@@ -1,24 +1,32 @@
 <template>
   <div class="accounts-page">
-    <div class="page-header">
-      <span class="interest-btn" @click="$router.push('/interest')">💹</span>
+    <div class="page-header tab-header">
       <span>账户管理</span>
-      <span class="refresh-btn" :class="{ spinning: loading }" @click="refreshQuotes">⟳</span>
+      <span class="interest-btn" aria-label="收益" @click="$router.push('/interest')">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17 10 11l4 4 6-7" /><path d="M15 8h5v5" /></svg>
+      </span>
+      <span class="refresh-btn" :class="{ spinning: loading }" aria-label="刷新行情" @click="refreshQuotes">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7" /><path d="M20 5v6h-6" /></svg>
+      </span>
     </div>
 
-    <!-- 资产概览 -->
-    <div class="overview">
-      <div class="overview-item">
-        <div class="label">净资产</div>
-        <div class="value">{{ netAssets < 0 ? '-¥' + fmt(Math.abs(netAssets)) : '¥' + fmt(netAssets) }}</div>
-      </div>
-      <div class="overview-item">
-        <div class="label">总负债</div>
-        <div class="value">{{ totalDebt > 0 ? '¥' + fmt(totalDebt) : '--' }}</div>
-      </div>
-      <div class="overview-item">
-        <div class="label">投资市值</div>
-        <div class="value">{{ investmentAccounts.length ? '¥' + fmt(totalMarketValue) : '--' }}</div>
+    <!-- 资产概览：深色净资产 Hero 卡 -->
+    <div class="net-card">
+      <div class="net-label">净资产</div>
+      <div class="net-value">{{ netAssets < 0 ? '-¥' + fmt(Math.abs(netAssets)) : '¥' + fmt(netAssets) }}</div>
+      <div class="net-grid">
+        <div class="net-cell">
+          <span class="k">总负债</span>
+          <span class="v">{{ totalDebt > 0 ? '¥' + fmt(totalDebt) : '--' }}</span>
+        </div>
+        <div class="net-cell">
+          <span class="k">投资市值</span>
+          <span class="v">{{ investmentAccounts.length ? '¥' + fmt(totalMarketValue) : '--' }}</span>
+        </div>
+        <div class="net-cell">
+          <span class="k">借出未收回</span>
+          <span class="v">{{ totalLend > 0 ? '¥' + fmt(totalLend) : '--' }}</span>
+        </div>
       </div>
     </div>
     <div v-if="quoteTip || staleTip" class="quote-tip">{{ staleTip || quoteTip }}</div>
@@ -29,28 +37,30 @@
       <div class="text">还没有账户，点击下方添加</div>
     </div>
 
-    <template v-for="group in accountGroups" :key="group.type">
-      <div class="group-header" @click="toggleGroup(group.type)">
+    <template v-for="group in accountGroups" :key="group.key">
+      <div class="group-header" @click="toggleGroup(group.key)">
         <span class="group-title">
           {{ group.label }}<span class="group-count">{{ group.items.length }}</span>
         </span>
         <span class="group-right">
           <span class="group-total">{{ groupTotalText(group) }}</span>
-          <span class="group-arrow" :class="{ folded: collapsedGroups[group.type] }">
+          <span class="group-arrow" :class="{ folded: collapsedGroups[group.key] }">
             <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 8.6 1.4 4 2.8 2.6 6 5.8 9.2 2.6 10.6 4z" /></svg>
           </span>
         </span>
       </div>
 
-      <div v-show="!collapsedGroups[group.type]">
+      <div v-show="!collapsedGroups[group.key]" class="group-list">
         <div
           v-for="acc in group.items"
           :key="acc.id"
           class="list-item"
           :class="{ dragging: draggingId === acc.id }"
           :data-acc-id="acc.id"
-          :data-group="group.type"
-          @click="openEdit(acc)"
+          :data-group="group.key"
+          @click="onAccountTap(acc)"
+          @pointerdown="onAccountPressStart($event, acc)"
+          @contextmenu.prevent
         >
           <div class="icon" :style="{ background: iconBgOf(acc) }">
             <AppIcon :icon="acc.icon" />
@@ -58,6 +68,7 @@
           <div class="info">
             <div class="title">
               {{ acc.name }}
+              <span v-if="acc.type_name" class="tag type-tag">{{ acc.type_name }}</span>
               <span v-if="acc.type === 'investment'" class="tag">{{ marketLabel(acc) }}</span>
             </div>
             <div class="subtitle">
@@ -71,7 +82,10 @@
                 · 持仓 {{ trimNum(acc.shares) }}{{ acc.market === 'gold' ? '克' : '份' }}
               </template>
               <template v-else-if="isLiabilityType(acc.type)">
-                {{ acc.type === 'credit' ? `信用账户 · 账单日 ${acc.bill_day} 号` : '欠款账户' }}
+                {{ acc.type === 'credit' ? `信用账户 · 账单日 ${acc.bill_day} 号` : '借入账户' }}
+              </template>
+              <template v-else-if="acc.type === 'lend'">
+                借出账户
               </template>
               <template v-else>
                 普通账户
@@ -115,19 +129,62 @@
 
     <button class="fab" @click="openAdd">+</button>
 
+    <!-- 长按账户：置顶 / 置底 / 编辑。点击账户本身是看明细，所以这里不再放「查看明细」 -->
+    <div v-if="actionAccount" class="modal-overlay" @click.self="actionAccount = null">
+      <div class="modal-content action-sheet">
+        <div class="sheet-title">
+          <AppIcon :icon="actionAccount.icon" />
+          <span>{{ actionAccount.name }}</span>
+        </div>
+        <div
+          class="sheet-item"
+          :class="{ disabled: isFirstInGroup(actionAccount) }"
+          @click="moveToEdge('top')"
+        >置顶（本分区）</div>
+        <div
+          class="sheet-item"
+          :class="{ disabled: isLastInGroup(actionAccount) }"
+          @click="moveToEdge('bottom')"
+        >置底（本分区）</div>
+        <div class="sheet-item" @click="editFromSheet">编辑账户</div>
+        <div class="sheet-cancel" @click="actionAccount = null">取消</div>
+      </div>
+    </div>
+
     <!-- 添加/编辑弹窗 -->
     <div v-if="showModal" class="modal-overlay" @click.self="closeModal">
       <div class="modal-content">
         <div class="modal-title">{{ editingId ? '编辑账户' : '新建账户' }}</div>
 
         <div class="modal-body">
-        <div class="form-group">
-          <label class="form-label">账户类型</label>
+        <div v-if="!editingId" class="form-group">
+          <label class="form-label">
+            账户类型
+            <span class="type-manage" @click="openTypeManager">管理类型</span>
+          </label>
           <div class="segmented">
-            <div class="seg" :class="{ active: form.type === 'cash' }" @click="form.type = 'cash'">普通</div>
-            <div class="seg" :class="{ active: form.type === 'credit' }" @click="form.type = 'credit'">信用</div>
-            <div class="seg" :class="{ active: form.type === 'debt' }" @click="form.type = 'debt'">欠款</div>
-            <div class="seg" :class="{ active: form.type === 'investment' }" @click="form.type = 'investment'">投资</div>
+            <div class="seg" :class="{ active: !Number(form.type_id) && form.type === 'cash' }" @click="pickBuiltinType('cash')">普通</div>
+            <div class="seg" :class="{ active: !Number(form.type_id) && form.type === 'credit' }" @click="pickBuiltinType('credit')">信用</div>
+            <div class="seg" :class="{ active: !Number(form.type_id) && form.type === 'borrow' }" @click="pickBuiltinType('borrow')">借入</div>
+            <div class="seg" :class="{ active: !Number(form.type_id) && form.type === 'lend' }" @click="pickBuiltinType('lend')">借出</div>
+            <div class="seg" :class="{ active: !Number(form.type_id) && form.type === 'investment' }" @click="pickBuiltinType('investment')">投资</div>
+          </div>
+          <!-- 自定义类型：只改名字和图标，钱怎么算还是看它挂靠的口径 -->
+          <div v-if="accountTypes.length" class="chip-row type-chip-row">
+            <span
+              v-for="t in accountTypes"
+              :key="t.id"
+              class="chip"
+              :class="{ 'chip-active': Number(form.type_id) === Number(t.id) }"
+              @click="pickCustomType(t)"
+            ><AppIcon :icon="t.icon" /> {{ t.name }}<em class="chip-kind">{{ ACCOUNT_KIND_LABEL[t.kind] }}</em></span>
+          </div>
+          <div class="field-hint">{{ kindHint(form.type) }}</div>
+        </div>
+        <div v-else class="form-group">
+          <label class="form-label">账户类型</label>
+          <div class="field-hint">
+            当前为「{{ editingTypeLabel }}」。账户类型创建后不可修改，避免把已有流水和持仓算错；需要换类型请新建账户。
           </div>
         </div>
 
@@ -136,27 +193,13 @@
           <input
             class="form-input"
             v-model="form.name"
-            :placeholder="form.type === 'investment' ? '如：黄金积存、白酒基金' : form.type === 'debt' ? '如：借呗、房贷、借朋友的钱' : '如：现金、银行卡'"
+            :placeholder="form.type === 'investment' ? '如：黄金积存、白酒基金' : form.type === 'borrow' ? '如：借呗、房贷、借朋友的钱' : form.type === 'lend' ? '如：借给朋友、应收账款' : '如：现金、银行卡'"
           />
         </div>
 
         <div class="form-group">
           <label class="form-label">图标</label>
-          <div v-for="group in iconGroups" :key="group.key" class="icon-group">
-            <div class="picker-label">{{ group.label }}</div>
-            <div class="icon-grid">
-              <div
-                v-for="item in group.items"
-                :key="item.value"
-                class="icon-cell"
-                :class="{ selected: form.icon === item.value }"
-                @click="form.icon = item.value"
-              >
-                <span class="cell-icon"><AppIcon :icon="item.value" /></span>
-                <span class="cell-label">{{ item.label }}</span>
-              </div>
-            </div>
-          </div>
+          <IconPicker v-model="form.icon" :groups="iconGroups" />
         </div>
 
         <!-- 投资账户 -->
@@ -277,7 +320,7 @@
         <!-- 普通 / 信用账户 -->
         <template v-else>
           <div class="form-group">
-            <label class="form-label">{{ isLiabilityType(form.type) ? '当前欠款（为正数，表示已欠金额）' : '期初余额' }}</label>
+            <label class="form-label">{{ formInitialLabel }}</label>
             <input
               class="form-input"
               type="text"
@@ -287,7 +330,7 @@
               @input="onDecimalInput('initial_balance', $event, 2)"
             />
             <div class="field-hint">
-              当前余额 = 期初 {{ isLiabilityType(form.type) ? '欠款' : '余额' }} + 记账累计，由流水自动计算
+              当前余额 = 期初 {{ formBalanceWord }} + 记账累计，由流水自动计算
             </div>
             <div v-if="editingId" class="adjust-link" @click="openAdjustFromEdit">
               调整账户金额 →
@@ -395,7 +438,7 @@
     <!-- 调整余额 -->
     <div v-if="showAdjust && adjustAccount" class="modal-overlay" @click.self="closeAdjust">
       <div class="modal-content">
-        <div class="modal-title">调整{{ isLiabilityType(adjustAccount.type) ? '欠款' : '余额' }}</div>
+        <div class="modal-title">调整{{ adjustBalanceWord }}</div>
 
         <div class="modal-body">
           <div class="adjust-summary">
@@ -408,7 +451,7 @@
 
           <div class="form-group">
             <label class="form-label">
-              调整为{{ isLiabilityType(adjustAccount.type) ? '欠款' : '余额' }}
+              调整为{{ adjustBalanceWord }}
             </label>
             <input
               class="form-input"
@@ -429,7 +472,7 @@
             <div class="mode-main">
               <div class="mode-title">直接校准</div>
               <div class="mode-desc">
-                只改期初{{ isLiabilityType(adjustAccount.type) ? '欠款' : '余额' }}，不产生任何账单，收支统计、报表、预算全部不变
+                只改期初{{ adjustBalanceWord }}，不产生任何账单，收支统计、报表、预算全部不变
               </div>
             </div>
             <span class="mode-arrow">›</span>
@@ -455,10 +498,50 @@
     <!-- 删除确认 -->
     <div v-if="confirmDel" class="confirm-dialog" @click.self="confirmDel = false">
       <div class="confirm-box">
-        <div class="msg">删除账户后，相关交易记录不会被删除；用到这个账户的周期记账规则会自动停用，需要你重新指定账户。确定继续吗？</div>
+        <div class="msg">删除账户后，相关交易记录不会被删除，转账里仍显示原来的账户名；用到这个账户的周期记账规则会自动停用，需要你重新指定账户。确定继续吗？</div>
         <div class="actions">
           <button class="btn btn-outline" @click="confirmDel = false">取消</button>
           <button class="btn btn-danger" @click="doDelete">删除</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 自定义账户类型管理 -->
+    <div v-if="showTypeManager" class="modal-overlay" @click.self="closeTypeManager">
+      <div class="modal-content">
+        <div class="modal-title">自定义账户类型</div>
+        <div class="modal-body">
+          <div class="field-hint">
+            自定义类型只是给账户一个新名字和图标；余额、欠款、市值怎么算，由它挂靠的「口径」决定，不能自创。
+          </div>
+          <div v-if="!accountTypes.length" class="field-hint">还没有自定义类型，先在下面添加一个</div>
+          <div v-for="t in accountTypes" :key="t.id" class="type-row">
+            <span class="type-row-icon"><AppIcon :icon="t.icon" /></span>
+            <span class="type-row-name">{{ t.name }}</span>
+            <span class="type-row-kind">{{ ACCOUNT_KIND_LABEL[t.kind] }}口径</span>
+            <span class="type-row-op" @click="editType(t)">编辑</span>
+            <span class="type-row-op danger" @click="removeType(t)">删除</span>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">{{ typeForm.id ? '编辑类型' : '新建类型' }}</label>
+            <input class="form-input" v-model="typeForm.name" placeholder="如：公积金、数字货币、公司报销" maxlength="8" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">图标</label>
+            <IconPicker v-model="typeForm.icon" :groups="iconGroups" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">挂靠口径</label>
+            <select class="form-input" v-model="typeForm.kind">
+              <option v-for="kind in ACCOUNT_KINDS" :key="kind" :value="kind">{{ ACCOUNT_KIND_LABEL[kind] }}口径</option>
+            </select>
+            <div class="field-hint">{{ kindHint(typeForm.kind) }}</div>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-outline" @click="closeTypeManager">关闭</button>
+          <button class="btn btn-primary" @click="submitType">{{ typeForm.id ? '保存修改' : '添加类型' }}</button>
         </div>
       </div>
     </div>
@@ -468,17 +551,26 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, watch } from 'vue'
-import { getAccounts, createAccount, updateAccount, deleteAccount, saveAccountOrder, createTransaction, getCategories, createCategory } from '../db'
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { getAccounts, createAccount, updateAccount, patchAccount, deleteAccount, saveAccountOrder, createTransaction, getCategories, createCategory, getAccountTypes, saveAccountType, deleteAccountType } from '../db'
 import { fetchGoldQuote, fetchFundQuote, fetchMoneyFundQuote, isValidFundCode, MONEY_FUND_PRESETS } from '../api/market'
 import { chatComplete, AI_MODEL, DEFAULT_BASE_URL } from '../api/ai'
 import { buildHoldingScanPrompt, parseHoldingScan, extractJson } from '../utils/aiAssistant'
 import { fileToImagePayload } from '../utils/imageInput'
 import { dailyInterest, todayStr } from '../utils/finance'
-import { ICON_GROUPS, getBrandIcon } from '../utils/icons'
+import { ICON_GROUPS, isTileIcon, normalizeIconValue } from '../utils/icons'
 import AppIcon from '../components/AppIcon.vue'
+import IconPicker from '../components/IconPicker.vue'
+import { ACCOUNT_KINDS, ACCOUNT_KIND_LABEL, typeGroupKey } from '../utils/accountTypes'
 
 const accounts = ref([])
+const route = useRoute()
+const router = useRouter()
+// 自定义账户类型：只影响展示分组，计量口径仍由账户上的 type 决定
+const accountTypes = ref([])
+const showTypeManager = ref(false)
+const typeForm = reactive({ id: 0, name: '', icon: 'ic:tag', kind: 'cash' })
 const showModal = ref(false)
 const editingId = ref(null)
 const confirmDel = ref(false)
@@ -511,19 +603,21 @@ const moneyErrors = reactive({})
 
 const iconGroups = ICON_GROUPS
 
-// 品牌图标自带品牌色底，外层容器不再叠加浅色背景
+// 品牌 / 线性图标自带底块，外层容器不再叠加浅色背景
 function iconBgOf(acc) {
-  if (getBrandIcon(acc.icon)) return 'transparent'
+  if (isTileIcon(acc.icon)) return 'transparent'
   if (acc.type === 'investment') return 'var(--success-light)'
-  // 欠款账户是负债，用红色底和普通账户区分开
-  if (acc.type === 'debt') return 'var(--danger-light)'
+  // 借入是负债、借出是应收资产，用不同底色区分
+  if (acc.type === 'borrow') return 'var(--danger-light)'
+  if (acc.type === 'lend') return 'var(--warning-light)'
   return 'var(--primary-light)'
 }
 
 const form = reactive({
   name: '',
-  icon: '💰',
+  icon: 'ic:cash',
   type: 'cash',
+  type_id: 0,
   market: 'gold',
   symbol: '',
   shares: '',
@@ -539,33 +633,141 @@ const form = reactive({
 const investmentAccounts = computed(() => accounts.value.filter(a => a.type === 'investment'))
 
 // 账户按类型分区块展示，每个区块可单独折叠
-// 欠款账户排在信用账户后面：两者都是负债，但欠款账户没有额度/账单日
-const ACCOUNT_TYPE_ORDER = ['cash', 'credit', 'debt', 'investment']
-const ACCOUNT_TYPE_LABELS = { cash: '普通账户', credit: '信用账户', debt: '欠款账户', investment: '投资账户' }
+// 信用 / 借入都是负债但计量不同；借出是应收资产；各自成区块
+const ACCOUNT_TYPE_ORDER = ['cash', 'credit', 'borrow', 'lend', 'investment']
+const ACCOUNT_TYPE_LABELS = { cash: '普通账户', credit: '信用账户', borrow: '借入账户', lend: '借出账户', investment: '投资账户' }
+const editingTypeLabel = computed(() => {
+  const custom = accountTypes.value.find(t => Number(t.id) === Number(form.type_id))
+  if (custom) return `${custom.icon || ''} ${custom.name}`.trim()
+  return ACCOUNT_TYPE_LABELS[form.type] || '普通账户'
+})
 const collapsedGroups = reactive({})
 
-const accountGroups = computed(() => ACCOUNT_TYPE_ORDER
-  .map(type => ({
-    type,
-    label: ACCOUNT_TYPE_LABELS[type],
-    items: accounts.value.filter(a => (a.type || 'cash') === type)
-  }))
-  .filter(group => group.items.length > 0))
-
-function toggleGroup(type) {
-  collapsedGroups[type] = !collapsedGroups[type]
+// 自定义类型被删掉时，引用它的账户必须能回落到内置分组，否则会从列表里消失
+const typeIdSet = computed(() => new Set(accountTypes.value.map(t => Number(t.id))))
+function groupKeyOf(acc) {
+  return typeGroupKey(acc, typeIdSet.value)
 }
 
-// 信用账户与欠款账户都是负债口径：界面填欠款正数，数据里存负数
+// 分组：先按口径排内置区块，紧跟着该口径下的自定义类型区块
+const accountGroups = computed(() => {
+  const groups = []
+  for (const kind of ACCOUNT_TYPE_ORDER) {
+    const plain = accounts.value.filter(a => groupKeyOf(a) === `kind-${kind}`)
+    if (plain.length) {
+      groups.push({ key: `kind-${kind}`, type: kind, label: ACCOUNT_TYPE_LABELS[kind], items: plain })
+    }
+    for (const t of accountTypes.value.filter(x => x.kind === kind)) {
+      const items = accounts.value.filter(a => groupKeyOf(a) === `ct-${t.id}`)
+      if (items.length) {
+        groups.push({ key: `ct-${t.id}`, type: kind, label: `${t.icon || ''} ${t.name}`.trim(), items })
+      }
+    }
+  }
+  return groups
+})
+
+function toggleGroup(key) {
+  collapsedGroups[key] = !collapsedGroups[key]
+}
+
+// ========== 自定义类型管理 ==========
+function kindHint(kind) {
+  if (kind === 'credit') return '负债口径：填额度、账单日、还款日，欠款按负数存储，计入净资产'
+  if (kind === 'borrow') return '负债口径：记借入的欠款（如借呗、房贷、向朋友借的钱），只记欠款金额，计入总负债'
+  if (kind === 'lend') return '资产口径：记借出去的钱，余额是尚未收回的金额，计入总资产'
+  if (kind === 'investment') return '投资口径：按「份额 × 行情价」算市值，不走流水余额'
+  return '普通口径：余额 = 期初 + 流水，可配货币基金按七日年化计息'
+}
+
+function pickBuiltinType(kind) {
+  form.type = kind
+  form.type_id = 0
+}
+
+function pickCustomType(t) {
+  form.type = t.kind
+  form.type_id = Number(t.id)
+}
+
+function openTypeManager() {
+  typeForm.id = 0
+  typeForm.name = ''
+  typeForm.icon = 'ic:tag'
+  typeForm.kind = 'cash'
+  showTypeManager.value = true
+}
+
+function closeTypeManager() {
+  showTypeManager.value = false
+}
+
+function editType(t) {
+  typeForm.id = Number(t.id)
+  typeForm.name = t.name
+  typeForm.icon = normalizeIconValue(t.icon || 'ic:tag')
+  typeForm.kind = t.kind
+}
+
+async function submitType() {
+  try {
+    await saveAccountType({ ...typeForm })
+    accountTypes.value = await getAccountTypes()
+    await loadData()
+    typeForm.id = 0
+    typeForm.name = ''
+    typeForm.icon = 'ic:tag'
+    showToast('已保存类型')
+  } catch (e) {
+    showToast(e.message || '保存失败')
+  }
+}
+
+async function removeType(t) {
+  const used = accounts.value.filter(a => Number(a.type_id) === Number(t.id)).length
+  const tip = used
+    ? `「${t.name}」下还有 ${used} 个账户，删除后它们会回到内置类型，确定删除吗？`
+    : `删除类型「${t.name}」？`
+  if (!window.confirm(tip)) return
+  try {
+    await deleteAccountType(t.id)
+    accountTypes.value = await getAccountTypes()
+    await loadData()
+    if (Number(typeForm.id) === Number(t.id)) typeForm.id = 0
+    showToast('已删除类型')
+  } catch (e) {
+    showToast(e.message || '删除失败')
+  }
+}
+
+// 信用账户与借入账户都是负债口径：界面填欠款正数，数据里存负数
 function isLiabilityType(type) {
-  return type === 'credit' || type === 'debt'
+  return type === 'credit' || type === 'borrow'
 }
 
-// 区块小计：普通账户看余额、信用和欠款看欠款、投资看市值
+// 各口径下界面称呼：负债叫欠款、借出叫借出、其余叫余额
+function balanceWord(type) {
+  if (isLiabilityType(type)) return '欠款'
+  if (type === 'lend') return '借出'
+  return '余额'
+}
+const formBalanceWord = computed(() => balanceWord(form.type))
+const formInitialLabel = computed(() => {
+  if (isLiabilityType(form.type)) return '当前欠款（为正数，表示已欠金额）'
+  if (form.type === 'lend') return '当前借出（为正数，表示尚未收回）'
+  return '期初余额'
+})
+const adjustBalanceWord = computed(() => balanceWord(adjustAccount.value?.type))
+
+// 区块小计：普通账户看余额、信用和借入看欠款、借出看未收回、投资看市值
 function groupTotalText(group) {
   if (isLiabilityType(group.type)) {
     const debt = group.items.reduce((sum, a) => sum + Math.max(0, -(Number(a.balance) || 0)), 0)
     return debt > 0 ? `欠款 ¥${fmt(debt)}` : '无欠款'
+  }
+  if (group.type === 'lend') {
+    const out = group.items.reduce((sum, a) => sum + (Number(a.balance) || 0), 0)
+    return out > 0 ? `借出 ¥${fmt(out)}` : '暂无借出'
   }
   if (group.type === 'investment') {
     return `市值 ¥${fmt(group.items.reduce((sum, a) => sum + marketValueOf(a), 0))}`
@@ -588,14 +790,14 @@ let suppressClickUntil = 0
 // 某类型区块的当前顺序，形如 "1,2,3"
 function groupOrderKey(type) {
   return accounts.value
-    .filter(a => (a.type || 'cash') === type)
+    .filter(a => groupKeyOf(a) === type)
     .map(a => Number(a.id))
     .join(',')
 }
 
 function startDrag(event, acc) {
   draggingId.value = Number(acc.id)
-  dragGroup = acc.type || 'cash'
+  dragGroup = groupKeyOf(acc)
   dragStartY = event.clientY
   dragMoved = false
   dragOrderBefore = groupOrderKey(dragGroup)
@@ -626,7 +828,7 @@ function onDragMove(event) {
 
 // 把 id 挪到该区块的第 targetIdx 位，其它类型账户的位置完全不动
 function moveWithinGroup(type, id, targetIdx) {
-  const groupAccounts = accounts.value.filter(a => (a.type || 'cash') === type)
+  const groupAccounts = accounts.value.filter(a => groupKeyOf(a) === type)
   const from = groupAccounts.findIndex(a => Number(a.id) === Number(id))
   if (from < 0) return
   const rest = groupAccounts.filter((_, index) => index !== from)
@@ -636,7 +838,7 @@ function moveWithinGroup(type, id, targetIdx) {
 
   const positions = []
   accounts.value.forEach((a, i) => {
-    if ((a.type || 'cash') === type) positions.push(i)
+    if (groupKeyOf(a) === type) positions.push(i)
   })
   const next = [...accounts.value]
   positions.forEach((pos, i) => { next[pos] = nextGroup[i] })
@@ -665,17 +867,112 @@ async function endDrag() {
   }
 }
 
+// ========== 点击看明细 / 长按出菜单 ==========
+// 点击进入账户明细，长按弹「置顶 / 置底 / 编辑」：
+// 编辑以前是点整行，现在让位给明细，改从长按菜单或明细页进
+const actionAccount = ref(null)
+const LONG_PRESS_MS = 460
+let pressTimer = null
+let pressStart = { x: 0, y: 0 }
+
+function clearPress() {
+  if (pressTimer) {
+    clearTimeout(pressTimer)
+    pressTimer = null
+  }
+  window.removeEventListener('pointermove', onPressMove)
+  window.removeEventListener('pointerup', clearPress)
+  window.removeEventListener('pointercancel', clearPress)
+}
+
+// 手指动了就当成滚动，不弹菜单
+function onPressMove(event) {
+  if (Math.abs(event.clientX - pressStart.x) > 8 || Math.abs(event.clientY - pressStart.y) > 8) clearPress()
+}
+
+function onAccountPressStart(event, acc) {
+  // 只认左键与触摸；拖拽手柄自己处理指针，长按不会被它误触
+  if (event.button && event.button !== 0) return
+  pressStart = { x: event.clientX, y: event.clientY }
+  clearPress()
+  pressTimer = setTimeout(() => {
+    // 长按到点后手指一松，浏览器可能补一个 click：直接拿时间戳挡掉。
+    // 不用布尔标记——弹层会盖在行上面，click 落不到行上，标记就会一直残留
+    suppressClickUntil = Date.now() + 600
+    // 轻震一下，让用户确认长按已生效；Web 端没有振动 API 也不会报错
+    navigator.vibrate?.(12)
+    actionAccount.value = acc
+  }, LONG_PRESS_MS)
+  window.addEventListener('pointermove', onPressMove)
+  window.addEventListener('pointerup', clearPress)
+  window.addEventListener('pointercancel', clearPress)
+}
+
+function onAccountTap(acc) {
+  // 长按弹完菜单松手会补一个 click，这时候不能跟着跳进明细页
+  if (Date.now() < suppressClickUntil) return
+  router.push(`/accounts/${acc.id}`)
+}
+
+function editFromSheet() {
+  const acc = actionAccount.value
+  actionAccount.value = null
+  if (acc) openEdit(acc)
+}
+
+// 同一个分区内的账户，按当前展示顺序
+function groupMembers(acc) {
+  const key = groupKeyOf(acc)
+  return accounts.value.filter(a => groupKeyOf(a) === key)
+}
+
+function isFirstInGroup(acc) {
+  return groupMembers(acc)[0]?.id === acc.id
+}
+
+function isLastInGroup(acc) {
+  const list = groupMembers(acc)
+  return list[list.length - 1]?.id === acc.id
+}
+
+// 置顶 / 置底只在本分区内生效：跨类型拖动会破坏「按类型分区」的前提
+async function moveToEdge(edge) {
+  const acc = actionAccount.value
+  if (!acc) return
+  const key = groupKeyOf(acc)
+  const members = groupMembers(acc)
+  const from = members.findIndex(a => Number(a.id) === Number(acc.id))
+  const target = edge === 'top' ? 0 : members.length - 1
+  actionAccount.value = null
+  if (members.length < 2 || from === target) return
+  // 与拖拽共用同一套重排与落库逻辑，两种排序不会打架
+  moveWithinGroup(key, acc.id, target)
+  try {
+    await saveAccountOrder(accounts.value.map(a => Number(a.id)))
+    showToast(edge === 'top' ? '已置顶' : '已置底')
+  } catch (e) {
+    showToast('保存顺序失败: ' + e.message)
+    await loadData()
+  }
+}
+
 const totalMarketValue = computed(() =>
   investmentAccounts.value.reduce((sum, acc) => sum + marketValueOf(acc), 0)
 )
 const totalProfit = computed(() =>
   investmentAccounts.value.reduce((sum, acc) => sum + profitOf(acc), 0)
 )
-// 信用账户和欠款账户余额为负表示欠款，负债取正值
+// 信用账户和借入账户余额为负表示欠款，负债取正值
 const totalDebt = computed(() =>
   accounts.value
     .filter(a => isLiabilityType(a.type))
     .reduce((sum, a) => sum + Math.max(0, -(Number(a.balance) || 0)), 0)
+)
+// 借出账户余额为正表示尚未收回的借出款，计入总资产
+const totalLend = computed(() =>
+  accounts.value
+    .filter(a => a.type === 'lend')
+    .reduce((sum, a) => sum + (Number(a.balance) || 0), 0)
 )
 const netAssets = computed(() =>
   accounts.value.reduce((sum, acc) => sum + assetValue(acc), 0)
@@ -766,7 +1063,7 @@ function availableCredit(acc) {
   const overpay = Math.max(0, value)
   return limit - debt + overpay
 }
-// 信用账户/欠款账户 balance 为负是欠款，为正说明多还了钱（溢缴款）
+// 信用账户/借入账户 balance 为负是欠款，为正说明多还了钱（溢缴款）
 function creditBalanceText(acc) {
   const value = Number(acc.balance) || 0
   if (value < 0) return `欠款 ¥${fmt(-value)}`
@@ -775,7 +1072,7 @@ function creditBalanceText(acc) {
 }
 
 // ========== 余额校准 ==========
-// 信用/欠款账户 balance 为负表示欠款，界面上统一显示成欠款正数
+// 信用/借入账户 balance 为负表示欠款，界面上统一显示成欠款正数
 const adjustCurrent = computed(() => {
   const acc = adjustAccount.value
   if (!acc) return 0
@@ -784,7 +1081,9 @@ const adjustCurrent = computed(() => {
 })
 const adjustCurrentLabel = computed(() => {
   const acc = adjustAccount.value
-  if (!acc || !isLiabilityType(acc.type)) return '账面余额'
+  if (!acc) return '账面余额'
+  if (acc.type === 'lend') return '账面借出'
+  if (!isLiabilityType(acc.type)) return '账面余额'
   if ((Number(acc.balance) || 0) <= 0) return '账面欠款'
   return acc.type === 'credit' ? '账面溢缴' : '账面多还'
 })
@@ -861,7 +1160,7 @@ async function doAdjust(mode) {
     return
   }
 
-  // 信用/欠款账户界面填的是欠款正数，换算成 balance 要取负
+  // 信用/借入账户界面填的是欠款正数，换算成 balance 要取负
   const targetBalance = isLiabilityType(acc.type) ? -target : target
   const diff = targetBalance - (Number(acc.balance) || 0)
   if (Math.abs(diff) < 0.005) {
@@ -872,11 +1171,9 @@ async function doAdjust(mode) {
   adjusting.value = true
   try {
     if (mode === 'offset') {
-      // 直接校准：把差额并进期初余额，不产生流水，统计口径完全不动
-      await updateAccount({
-        ...acc,
-        initial_balance: (Number(acc.initial_balance) || 0) + diff
-      })
+      // 直接校准：把差额并进期初余额，不产生流水，统计口径完全不动。
+      // 只写期初这一列：adjustAccount 是弹窗打开时的快照，整行写回会把其它刚改过的设置滚回旧值
+      await patchAccount(acc.id, { initial_balance: (Number(acc.initial_balance) || 0) + diff })
       showToast('已校准，未计入账单')
     } else {
       const type = diff > 0 ? 'income' : 'expense'
@@ -1218,8 +1515,9 @@ function applyScanToExisting() {
 // ========== 弹窗 ==========
 function resetForm() {
   form.name = ''
-  form.icon = '💰'
+  form.icon = 'ic:cash'
   form.type = 'cash'
+  form.type_id = 0
   form.market = 'gold'
   form.symbol = ''
   form.shares = ''
@@ -1248,13 +1546,15 @@ function openEdit(acc) {
   if (Date.now() < suppressClickUntil) return
   editingId.value = acc.id
   form.name = acc.name
-  form.icon = acc.icon || '💰'
+  form.icon = normalizeIconValue(acc.icon || 'ic:cash')
   form.type = acc.type || 'cash'
+  // 自定义类型回填：为空说明用的是内置类型
+  form.type_id = Number(acc.type_id) || 0
   form.market = acc.market || 'gold'
   form.symbol = acc.symbol || ''
   form.shares = acc.shares ? trimNum(acc.shares) : ''
   form.cost_price = acc.cost_price ? trimNum(acc.cost_price) : ''
-  // 信用/欠款账户对用户展示欠款正数，存储层统一用负数；
+  // 信用/借入账户对用户展示欠款正数，存储层统一用负数；
   // 回填时必须取绝对值，否则再保存一次会「负负得正」把欠款变成资产
   form.initial_balance = acc.initial_balance
     ? trimNum(isLiabilityType(acc.type) ? Math.abs(acc.initial_balance) : acc.initial_balance)
@@ -1285,7 +1585,9 @@ function showToast(msg) {
 }
 
 async function loadData() {
-  accounts.value = await getAccounts()
+  const [accs, types] = await Promise.all([getAccounts(), getAccountTypes()])
+  accounts.value = accs
+  accountTypes.value = types
 }
 
 async function save() {
@@ -1310,15 +1612,17 @@ async function save() {
     name: form.name.trim(),
     icon: form.icon,
     type: form.type,
+    // 自定义类型 id：0 表示用内置类型
+    type_id: Number(form.type_id) || null,
     market: form.type === 'investment' ? form.market : '',
     symbol: form.type === 'investment' && form.market === 'fund' ? form.symbol : '',
     shares: form.type === 'investment' ? Number(form.shares) || 0 : 0,
     cost_price: form.type === 'investment' ? Number(form.cost_price) || 0 : 0,
-    // 信用/欠款账户：界面填欠款正数，存入时转为负数
+    // 信用/借入账户：界面填欠款正数，存入时转为负数；借出填正数
     initial_balance: form.type === 'investment'
       ? 0
       : (isLiabilityType(form.type) ? -rawInitial : rawInitial),
-    // 额度只有信用卡有，欠款账户没有额度概念
+    // 额度只有信用卡有，借入 / 借出账户没有额度概念
     credit_limit: form.type === 'credit' ? Number(form.credit_limit) || 0 : 0,
     bill_day: Number(form.bill_day) || 1,
     repay_day: Number(form.repay_day) || 1,
@@ -1362,7 +1666,21 @@ watch(() => form.market, (market) => {
 onMounted(async () => {
   await loadData()
   await loadQuotes()
+  openEditFromQuery()
 })
+
+// 长按计时器要及时清掉，否则离开页面后它还会去改一个已经不用的状态
+onUnmounted(clearPress)
+
+// 账户明细页的「编辑」按钮带 ?edit=id 回来：直接弹出编辑框，不用再长按一次
+function openEditFromQuery() {
+  const id = Number(route.query.edit)
+  if (!id) return
+  // 先清掉 query，避免从明细页来回切时反复弹框
+  router.replace({ path: '/accounts' })
+  const acc = accounts.value.find(a => Number(a.id) === id)
+  if (acc) openEdit(acc)
+}
 </script>
 
 <style scoped>
@@ -1370,23 +1688,78 @@ onMounted(async () => {
   min-height: 100%;
   position: relative;
 }
-.refresh-btn {
-  position: absolute;
-  right: 14px;
-  top: 50%;
-  transform: translateY(-50%);
-  font-size: 18px;
-  cursor: pointer;
-  padding: 4px 8px;
+/* 长按不能选中文字，也不能弹系统上下文菜单，否则操作面板还没出来就先蹦出一个系统菜单 */
+.list-item {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
+/* 长按账户后的操作面板 */
+.sheet-title {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 14px;
+}
+.sheet-item {
+  padding: 14px;
+  text-align: center;
+  font-size: 15px;
+  color: var(--text);
+  border-top: 1px solid var(--divider);
+}
+.sheet-item:active {
+  background: var(--active);
+}
+.sheet-item.disabled {
+  color: var(--text-tertiary);
+  pointer-events: none;
+}
+.sheet-cancel {
+  margin-top: 10px;
+  padding: 14px;
+  text-align: center;
+  font-size: 15px;
+  color: var(--text-secondary);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+.page-header.tab-header {
+  position: relative;
+}
+.refresh-btn,
 .interest-btn {
   position: absolute;
-  left: 14px;
   top: 50%;
   transform: translateY(-50%);
-  font-size: 18px;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
   cursor: pointer;
-  padding: 4px 8px;
+  padding: 0;
+}
+.refresh-btn { right: 16px; }
+.interest-btn { right: 62px; }
+.refresh-btn svg,
+.interest-btn svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .refresh-btn.spinning {
   animation: spin 1s linear infinite;
@@ -1395,35 +1768,70 @@ onMounted(async () => {
   to { transform: translateY(-50%) rotate(360deg); }
 }
 
-.overview {
-  display: flex;
+/* 净资产深色 Hero 卡：一个主数字 + 三列拆项 */
+.net-card {
+  position: relative;
+  overflow: hidden;
+  margin: 4px 16px 12px;
+  padding: 20px;
+  border-radius: 26px;
+  background: var(--hero-grad);
+  color: #fff;
+  box-shadow: var(--shadow-hero);
+}
+.net-card::after {
+  content: '';
+  position: absolute;
+  right: -64px;
+  top: -84px;
+  width: 180px;
+  height: 180px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(94, 234, 212, 0.26) 0%, rgba(94, 234, 212, 0) 70%);
+  pointer-events: none;
+}
+.net-label {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.6);
+  letter-spacing: 0.3px;
+}
+.net-value {
+  margin-top: 6px;
+  font-size: 32px;
+  font-weight: 750;
+  letter-spacing: -1.1px;
+  line-height: 1.15;
+}
+.net-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
   gap: 8px;
-  padding: 14px 16px;
-  background: var(--card);
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
 }
-.overview-item {
-  flex: 1;
-  text-align: center;
-  background: linear-gradient(180deg, #F9FBFF 0%, #F2F6FD 100%);
-  border: 1px solid #EDF2FB;
-  border-radius: 12px;
-  padding: 11px 6px;
+.net-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
 }
-.overview-item .label {
+.net-cell .k {
   font-size: 11px;
-  color: var(--text-secondary);
-  margin-bottom: 5px;
+  color: rgba(255, 255, 255, 0.55);
 }
-.overview-item .value {
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: -0.3px;
+.net-cell .v {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .quote-tip {
-  padding: 0 16px 10px;
+  padding: 0 20px 10px;
   font-size: 12px;
-  color: var(--text-secondary);
-  background: var(--card);
+  color: var(--text-tertiary);
 }
 
 .list-item .info .title {
@@ -1432,22 +1840,31 @@ onMounted(async () => {
   gap: 6px;
 }
 
-/* 账户按类型分区块：标题行可点击折叠，右侧显示该区块小计 */
+/* 账户按类型分区块：标题行可点击折叠，账户行包在圆角卡片里 */
 .group-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 16px 6px;
-  background: var(--bg);
+  padding: 14px 20px 7px;
+  background: transparent;
   font-size: 12px;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
 }
 .group-title {
-  font-weight: 500;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+}
+.group-list {
+  margin: 0 16px 6px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
 }
 .group-count {
   margin-left: 4px;
@@ -1543,26 +1960,39 @@ onMounted(async () => {
   color: var(--success);
 }
 
-/* 标签选择 chips */
-.chip-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+/* 自定义类型：chip 里带一个口径角标，用户才知道它按哪种方式算钱（chip 基础样式见全局） */
+.type-chip-row { margin-top: 8px; }
+.chip-kind {
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: var(--fill-strong);
+  font-style: normal;
+  font-size: 10px;
 }
-.chip {
-  padding: 6px 12px;
-  border-radius: 16px;
+.type-tag {
   background: var(--bg);
-  font-size: 12px;
-  border: 2px solid transparent;
-  cursor: pointer;
-  transition: all 0.2s;
+  color: var(--text-secondary);
 }
-.chip-active {
-  border-color: var(--primary);
-  background: var(--primary-light);
+.type-manage {
+  float: right;
   color: var(--primary);
+  font-size: 12px;
+  font-weight: 500;
 }
+.type-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--divider);
+  font-size: 13px;
+}
+.type-row-icon { display: inline-flex; width: 20px; justify-content: center; }
+.type-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.type-row-kind { color: var(--text-secondary); font-size: 12px; }
+.type-row-op { color: var(--primary); font-size: 12px; padding: 2px 4px; }
+.type-row-op.danger { color: var(--danger); }
 .interest-input {
   margin-top: 8px;
   padding: 9px 12px;
@@ -1570,27 +2000,6 @@ onMounted(async () => {
 }
 .up { color: var(--danger); }
 .down { color: var(--success); }
-
-.segmented {
-  display: flex;
-  background: var(--bg);
-  border-radius: 10px;
-  padding: 3px;
-}
-.segmented .seg {
-  flex: 1;
-  text-align: center;
-  padding: 9px 4px;
-  border-radius: 8px;
-  font-size: 14px;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: all 0.2s;
-}
-.segmented .seg.active {
-  background: var(--primary);
-  color: #fff;
-}
 
 .input-row {
   display: flex;
@@ -1610,7 +2019,7 @@ onMounted(async () => {
 }
 .quote-hint .quote-time {
   margin-left: 6px;
-  color: #aaa;
+  color: var(--text-tertiary);
 }
 .error-text {
   color: var(--danger);
@@ -1627,63 +2036,11 @@ onMounted(async () => {
   margin-left: 6px;
 }
 
-/* 字段说明与并排表单 */
-.field-hint {
-  font-size: 12px;
-  color: var(--text-secondary);
-  margin-top: 6px;
-  line-height: 1.5;
-}
-
-/* 自动入账开关 */
-.switch-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  cursor: pointer;
-}
+/* 自动入账开关（开关基础样式见全局，这里只留布局覆盖） */
 .auto-earn-row {
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--divider);
-}
-.switch-info {
-  flex: 1;
-  min-width: 0;
-}
-.switch-title {
-  font-size: 14px;
-  font-weight: 500;
-}
-.switch-desc {
-  font-size: 12px;
-  color: var(--text-secondary);
-  margin-top: 2px;
-  line-height: 1.5;
-}
-.switch {
-  width: 46px;
-  height: 26px;
-  border-radius: 13px;
-  background: #D8DDE3;
-  padding: 3px;
-  transition: background 0.2s;
-  flex-shrink: 0;
-}
-.switch span {
-  display: block;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: #fff;
-  transition: transform 0.2s;
-}
-.switch.on {
-  background: var(--primary);
-}
-.switch.on span {
-  transform: translateX(20px);
 }
 .field-hint.diff-up { color: var(--success); }
 .field-hint.diff-down { color: var(--danger); }
@@ -1754,7 +2111,7 @@ onMounted(async () => {
 }
 .mode-arrow {
   font-size: 18px;
-  color: #ccc;
+  color: var(--text-tertiary);
   flex-shrink: 0;
 }
 .form-row {
@@ -1795,54 +2152,7 @@ onMounted(async () => {
   scrollbar-width: thin;
 }
 
-/* 图标选择器：图标 + 文字描述，窄屏 4 列、宽屏 5 列 */
-.icon-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(48px, 1fr));
-  gap: 8px;
-}
-.picker-label {
-  font-size: 12px;
-  color: var(--text-tertiary);
-  margin: 12px 0 6px;
-}
-.icon-cell {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  padding: 6px 2px 5px;
-  border-radius: 10px;
-  background: var(--bg);
-  border: 2px solid transparent;
-  cursor: pointer;
-  transition: all 0.2s;
-}
-.icon-cell.selected {
-  border-color: var(--primary);
-  background: var(--primary-light);
-}
-/* 固定高度让 emoji 与品牌 logo 两种尺寸在同一行基线对齐 */
-.cell-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  height: 30px;
-  font-size: 20px;
-}
-.cell-label {
-  max-width: 100%;
-  font-size: 10px;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.icon-cell.selected .cell-label {
-  color: var(--primary);
-  font-weight: 500;
-}
+/* 图标选择器已拆到 IconPicker 组件，旧的每格带小字的平铺网格样式不再使用 */
 
 /* AI 识别持仓截图 */
 .ai-scan-btn {
@@ -1874,12 +2184,12 @@ onMounted(async () => {
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--warning-light);
-  border: 1px solid #FBE0B0;
+  border: 1px solid var(--warning-border);
 }
 .scan-match-text {
   font-size: 12px;
   line-height: 1.6;
-  color: #A15C00;
+  color: var(--warning-text);
 }
 .scan-match-actions {
   display: flex;
@@ -1897,8 +2207,8 @@ onMounted(async () => {
 }
 .scan-match-btn.ghost {
   background: var(--card);
-  border-color: #EBCB96;
-  color: #A15C00;
+  border-color: var(--warning-border);
+  color: var(--warning-text);
 }
 .scan-match-btn.primary {
   background: var(--primary);

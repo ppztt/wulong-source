@@ -6,7 +6,11 @@ const routes = [
   { path: '/add', name: 'AddTransaction', component: () => import('../views/AddTransaction.vue') },
   { path: '/edit/:id', name: 'EditTransaction', component: () => import('../views/AddTransaction.vue'), props: true },
   { path: '/accounts', name: 'Accounts', component: () => import('../views/Accounts.vue') },
+  // 账户明细：点击账户进来，列表页本身仍是底部 Tab 根页
+  { path: '/accounts/:id', name: 'AccountDetail', component: () => import('../views/AccountDetail.vue'), props: true },
   { path: '/statistics', name: 'Statistics', component: () => import('../views/Statistics.vue') },
+  // 净资产趋势详情：从报表页净资产趋势卡点进来，可按日 / 月 / 年翻看
+  { path: '/net-worth', name: 'NetWorthDetail', component: () => import('../views/NetWorthDetail.vue') },
   { path: '/budgets', name: 'Budgets', component: () => import('../views/Budgets.vue') },
   { path: '/interest', name: 'Interest', component: () => import('../views/Interest.vue') },
   { path: '/guide', name: 'Guide', component: () => import('../views/Guide.vue') },

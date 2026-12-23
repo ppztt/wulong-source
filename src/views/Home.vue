@@ -1,35 +1,45 @@
 <template>
   <div class="home-page">
-    <!-- 月份选择 & 月度概览 -->
-    <div class="summary-header">
-      <span class="search-btn" @click="$router.push('/search')">🔍</span>
-      <span class="ai-btn" @click="$router.push('/assistant')">🐢</span>
-      <div class="month-selector" @click="showMonthPicker = true">
-        <span class="arrow left">‹</span>
-        <span class="month-text">{{ displayMonth }}</span>
-        <span class="arrow right">›</span>
+    <!-- 顶部：月份切换 + 搜索 / AI 入口 -->
+    <header class="home-head">
+      <div class="month-nav">
+        <button class="month-arrow" aria-label="上个月" @click="shiftMonth(-1)">‹</button>
+        <button class="month-pill" @click="showMonthPicker = true">
+          {{ displayMonth }}
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+        </button>
+        <button class="month-arrow" aria-label="下个月" @click="shiftMonth(1)">›</button>
       </div>
-      <div class="summary-cards">
-        <div class="summary-item">
-          <div class="label">支出</div>
-          <div class="value expense">¥{{ totals.expense.toFixed(2) }}</div>
+      <div class="head-actions">
+        <button class="icon-btn" aria-label="搜索" @click="$router.push('/search')">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.2 4.2" /></svg>
+        </button>
+        <button class="icon-btn ai" aria-label="小乌 AI 助手" @click="$router.push('/assistant')">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 13.9 9l5.6 1.9-5.6 1.9L12 18.4l-1.9-5.6L4.5 10.9 10.1 9z" /><path d="M18.5 16.5 19.3 19l2.2.8-2.2.8-.8 2.4-.8-2.4-2.2-.8 2.2-.8z" /></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 月度概览：深色 Hero 卡，支出为主数字 -->
+    <section class="hero">
+      <div class="hero-label">{{ heroLabel }}</div>
+      <div class="hero-amount"><span class="cur">¥</span>{{ totals.expense.toFixed(2) }}</div>
+      <div class="hero-meta">
+        <div class="hero-meta-item">
+          <span class="k">收入</span>
+          <span class="v mint">+¥{{ totals.income.toFixed(2) }}</span>
         </div>
-        <div class="summary-item">
-          <div class="label">收入</div>
-          <div class="value income">¥{{ totals.income.toFixed(2) }}</div>
-        </div>
-        <div class="summary-item">
-          <div class="label">结余</div>
-          <div class="value" :class="totals.income - totals.expense >= 0 ? 'income' : 'expense'">
-            ¥{{ (totals.income - totals.expense).toFixed(2) }}
-          </div>
+        <span class="meta-sep"></span>
+        <div class="hero-meta-item">
+          <span class="k">结余</span>
+          <span class="v">¥{{ (totals.income - totals.expense).toFixed(2) }}</span>
         </div>
       </div>
 
       <!-- 预算提示：只在同时存在总预算时出现 -->
       <div
         v-if="budgetTip"
-        class="budget-tip"
+        class="hero-tip"
         :class="budgetTipLevel"
         @click="$router.push('/budgets')"
       >
@@ -38,62 +48,78 @@
       </div>
 
       <!-- 待报销汇总：垫付的钱总要收回来，别沉在流水里 -->
-      <div v-if="pendingReimburse.count" class="reimburse-bar" @click="$router.push('/search?reimburse=pending')">
+      <div v-if="pendingReimburse.count" class="hero-tip" @click="$router.push('/search?reimburse=pending')">
         <span>待报销 {{ pendingReimburse.count }} 笔 · ¥{{ pendingReimburse.total.toFixed(2) }}</span>
         <span class="reimburse-more">去处理 ›</span>
       </div>
-    </div>
+    </section>
 
     <!-- 交易列表 -->
     <div class="transaction-list">
-      <div v-if="groupedTransactions.length === 0" class="empty-state">
+      <div v-if="loading" class="sk-list">
+        <div v-for="i in 4" :key="i" class="skeleton sk-row"></div>
+      </div>
+      <div v-else-if="groupedTransactions.length === 0" class="empty-state">
         <div class="emoji">📝</div>
         <div class="text">暂无记录，点击右下角 + 开始记账</div>
       </div>
 
       <template v-for="group in groupedTransactions" :key="group.date">
-        <div class="date-header">
-          <span>{{ group.dateLabel }}</span>
-          <span class="day-total">
-            <template v-if="group.expense > 0">支出 ¥{{ group.expense.toFixed(2) }}</template>
-            <template v-if="group.expense > 0 && group.income > 0"> · </template>
-            <template v-if="group.income > 0">收入 ¥{{ group.income.toFixed(2) }}</template>
-            <template v-if="group.expense === 0 && group.income === 0">仅转账</template>
-          </span>
-        </div>
-        <SwipeRow
-          v-for="item in group.items"
-          :key="item.id"
-          @copy="copyTransaction(item)"
-          @delete="askDelete(item)"
-        >
-          <div class="list-item" @click="goEdit(item.id)">
-            <div class="icon" :style="{ background: iconBg(item) }">
-              {{ iconOf(item) }}
-            </div>
-            <div class="info">
-              <div class="title">
-                {{ titleOf(item) }}
-                <span
-                  v-if="item.type === 'expense' && item.reimburse_status !== 'none'"
-                  class="reimburse-tag"
-                  :class="item.reimburse_status"
-                >{{ item.reimburse_status === 'pending' ? '待报销' : '已报销' }}</span>
-                <span v-if="item.auto_source" class="auto-tag">自动</span>
-              </div>
-              <div class="subtitle">
-                {{ subtitleOf(item) }}
-                <template v-if="item.note"> · {{ item.note }}</template>
-              </div>
-              <div v-if="item.tags && item.tags.length" class="tag-row">
-                <span v-for="tag in item.tags" :key="tag.id" class="mini-tag">{{ tag.name }}</span>
-              </div>
-            </div>
-            <div class="amount" :class="item.type">
-              {{ amountOf(item) }}
-            </div>
+        <div class="day-section">
+          <div class="date-header">
+            <span>{{ group.dateLabel }}</span>
+            <span class="day-total">
+              <template v-if="group.expense > 0">支出 ¥{{ group.expense.toFixed(2) }}</template>
+              <template v-if="group.expense > 0 && group.refund > 0"> · </template>
+              <template v-if="group.refund > 0">退款 ¥{{ group.refund.toFixed(2) }}</template>
+              <template v-if="(group.expense > 0 || group.refund > 0) && group.income > 0"> · </template>
+              <template v-if="group.income > 0">收入 ¥{{ group.income.toFixed(2) }}</template>
+              <template v-if="group.expense === 0 && group.refund === 0 && group.income === 0">仅转账</template>
+            </span>
           </div>
-        </SwipeRow>
+          <div class="day-card">
+            <SwipeRow
+              v-for="item in group.items"
+              :key="item.id"
+              @copy="copyTransaction(item)"
+              @delete="askDelete(item)"
+            >
+              <div class="list-item" @click="goEdit(item.id)">
+                <div class="icon" :style="{ background: iconBg(item) }">
+                  {{ iconOf(item) }}
+                </div>
+                <div class="info">
+                  <div class="title">
+                    {{ titleOf(item) }}
+                    <span
+                      v-if="item.type === 'expense' && item.reimburse_status !== 'none'"
+                      class="reimburse-tag"
+                      :class="item.reimburse_status"
+                    >{{ item.reimburse_status === 'pending' ? '待报销' : '已报销' }}</span>
+                    <span v-if="item.auto_source" class="auto-tag">自动</span>
+                    <span v-if="item.split_group" class="auto-tag">拆分</span>
+                    <span v-if="isRefund(item)" class="refund-tag">退款</span>
+                  </div>
+                  <div class="subtitle">
+                    {{ subtitleOf(item) }}
+                    <template v-if="item.note"> · {{ item.note }}</template>
+                  </div>
+                  <div v-if="item.tags && item.tags.length" class="tag-row">
+                    <span v-for="tag in item.tags" :key="tag.id" class="mini-tag">{{ tag.name }}</span>
+                  </div>
+                </div>
+                <div class="amount-box">
+                  <div class="amount" :class="amountClassOf(item)">
+                    {{ amountOf(item) }}
+                  </div>
+                  <div v-if="balanceAfterText(item)" class="balance-after">
+                    {{ balanceAfterText(item) }}
+                  </div>
+                </div>
+              </div>
+            </SwipeRow>
+          </div>
+        </div>
       </template>
     </div>
 
@@ -138,15 +164,21 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
-  getTransactions, getMonthlyTotals, runRecurringRules, getBudgets,
+  getAccounts, getTransactions, getMonthlyTotals, runRecurringRules, getBudgets,
   deleteTransaction, RECURRING_DIRTY_KEY
 } from '../db'
 import { budgetProgress } from '../utils/finance'
+import { buildBalanceAfterMap, balanceAfterOf, formatBalanceAfter } from '../utils/balanceAfter'
+import { transferOpTitle } from '../utils/accountOperations'
+import { isRefundTransaction, refundAmount, transactionTitle } from '../utils/refund'
 import { syncDailyEarnings } from '../utils/dailyEarnings'
 import SwipeRow from '../components/SwipeRow.vue'
 
 const router = useRouter()
 const transactions = ref([])
+// 每笔流水变化后的余额：由账户期初 + 全量流水重放得到
+const balanceAfterMap = ref(new Map())
+const loading = ref(true)
 const totals = ref({ expense: 0, income: 0 })
 const currentMonth = ref(getCurrentMonth())
 const showMonthPicker = ref(false)
@@ -171,7 +203,7 @@ const budgetTipText = computed(() => {
   const remain = Math.abs(tip.remaining).toFixed(2)
   if (tip.percent > 100) return `本期预算已超支 ¥${remain}`
   if (tip.percent >= 80) return `本期预算快用完了，还剩 ¥${remain}`
-  return `本期预算剩余 ¥${remain}`
+  return `本期预算剩余 ¥${remain} · 日均可用 ¥${(Number(tip.dailyAvailable) || 0).toFixed(2)}`
 })
 
 function getCurrentMonth() {
@@ -180,6 +212,11 @@ function getCurrentMonth() {
 }
 
 const displayMonth = computed(() => formatMonthLabel(currentMonth.value))
+
+// 看当月时简化为“本月支出”，翻到历史月份才带上年月，避免和顶部月份重复
+const heroLabel = computed(() =>
+  currentMonth.value === getCurrentMonth() ? '本月支出' : `${displayMonth.value}支出`
+)
 
 function formatMonthLabel(ym) {
   const [y, m] = ym.split('-')
@@ -204,34 +241,46 @@ function selectMonth(m) {
   showMonthPicker.value = false
 }
 
+// 顶部左右箭头直接翻月，点中间月份才弹选择器
+function shiftMonth(delta) {
+  const [y, m] = currentMonth.value.split('-').map(Number)
+  const d = new Date(y, (m || 1) - 1 + delta, 1)
+  currentMonth.value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+}
+
 // 按月日分组
 const groupedTransactions = computed(() => {
   const groups = {}
   for (const t of transactions.value) {
     const date = t.date?.split(' ')[0] || t.date
     if (!groups[date]) {
-      groups[date] = { date, dateLabel: formatDateLabel(date), items: [], expense: 0, income: 0 }
+      groups[date] = { date, dateLabel: formatDateLabel(date), items: [], expense: 0, refund: 0, income: 0 }
     }
     groups[date].items.push(t)
-    // 转账只是账户间挪钱，不计入当日收支小计
-    if (t.type === 'expense') groups[date].expense += Number(t.amount) || 0
-    else if (t.type === 'income') groups[date].income += Number(t.amount) || 0
+    // 转账只是账户间挪钱，不计入当日收支小计；退款单独列出，不把当天支出冲成负数
+    if (t.type === 'expense') {
+      if (isRefundTransaction(t)) groups[date].refund += refundAmount(t)
+      else groups[date].expense += Number(t.amount) || 0
+    } else if (t.type === 'income') groups[date].income += Number(t.amount) || 0
   }
   return Object.values(groups).sort((a, b) => b.date.localeCompare(a.date))
 })
 
 // ========== 流水展示 ==========
+function isRefund(item) { return isRefundTransaction(item) }
 function iconOf(item) {
   if (item.type === 'transfer') return '↔️'
+  if (isRefundTransaction(item)) return '↩️'
   return item.category_icon || '📌'
 }
 function iconBg(item) {
   if (item.type === 'transfer') return 'var(--primary-light)'
+  if (isRefundTransaction(item)) return 'var(--success-light)'
   return item.type === 'expense' ? 'var(--danger-light)' : 'var(--success-light)'
 }
 function titleOf(item) {
-  if (item.type === 'transfer') return '转账'
-  return item.category_name || '未分类'
+  if (item.type === 'transfer') return transferOpTitle(item) || '转账'
+  return transactionTitle(item)
 }
 function subtitleOf(item) {
   if (item.type === 'transfer') {
@@ -239,11 +288,20 @@ function subtitleOf(item) {
   }
   return item.account_name || ''
 }
+function amountClassOf(item) {
+  if (isRefundTransaction(item)) return 'income'
+  return item.type
+}
 function amountOf(item) {
+  if (isRefundTransaction(item)) return `+¥${refundAmount(item).toFixed(2)}`
   const value = `¥${(Number(item.amount) || 0).toFixed(2)}`
   if (item.type === 'expense') return `-${value}`
   if (item.type === 'income') return `+${value}`
   return value
+}
+function balanceAfterText(item) {
+  const value = balanceAfterOf(balanceAfterMap.value, item)
+  return value === null ? '' : formatBalanceAfter(value)
 }
 
 function formatDateLabel(dateStr) {
@@ -269,14 +327,19 @@ async function loadData() {
       if (dirty) localStorage.removeItem(RECURRING_DIRTY_KEY)
       if (created > 0) showToast(`已自动生成 ${created} 笔周期账单`)
     }
-    const [trans, tot] = await Promise.all([
+    const [trans, tot, accounts, allTx] = await Promise.all([
       getTransactions({ yearMonth: currentMonth.value }),
-      getMonthlyTotals(currentMonth.value)
+      getMonthlyTotals(currentMonth.value),
+      getAccounts(),
+      getTransactions()
     ])
     transactions.value = trans
     totals.value = tot
+    balanceAfterMap.value = buildBalanceAfterMap(accounts, allTx)
   } catch (e) {
     showToast('加载失败: ' + e.message)
+  } finally {
+    loading.value = false
   }
 }
 
@@ -286,6 +349,10 @@ function goEdit(id) {
 
 // 右滑复制：带上原记录跳到记一笔，日期换成今天，金额留给用户改
 function copyTransaction(item) {
+  if (isRefundTransaction(item)) {
+    showToast('退款记录不能直接复制，请到原支出里登记退款')
+    return
+  }
   router.push({
     path: '/add',
     state: {
@@ -336,10 +403,15 @@ async function loadBudgetTip() {
       return
     }
     // 不做日期预筛：预算可能在本周期中途创建，本周期更早的支出同样要计入
-    // 自动生成的盈亏账单不算消费，排除在外
-    const trans = (await getTransactions({ type: 'expense' })).filter(t => !t.auto_source)
+    // 自动生成的盈亏账单由 budgetProgress 内部排除
+    const trans = await getTransactions({ type: 'expense' })
     const progress = budgetProgress(total, trans)
-    budgetTip.value = { remaining: progress.remaining, percent: progress.percent }
+    budgetTip.value = {
+      remaining: progress.remaining,
+      percent: progress.percent,
+      daysLeft: progress.daysLeft,
+      dailyAvailable: progress.dailyAvailable
+    }
   } catch (e) {
     budgetTip.value = null
   }
@@ -403,92 +475,183 @@ onUnmounted(() => stopAfterEach())
 </script>
 
 <style scoped>
-.summary-header {
-  background: linear-gradient(140deg, #4A7CF7 0%, #6B9BFF 55%, #7FB0FF 100%);
-  padding: 18px 16px 24px;
-  color: #fff;
-  position: relative;
-  border-radius: 0 0 24px 24px;
-  box-shadow: 0 8px 22px rgba(74, 124, 247, 0.22);
+/* 顶部导航：月份切换 + 圆角图标按钮 */
+.home-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px 8px;
 }
-.search-btn {
-  position: absolute;
-  right: 14px;
-  top: 12px;
-  font-size: 16px;
-  padding: 4px 6px;
+.month-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.month-arrow {
+  width: 32px;
+  height: 32px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 20px;
+  line-height: 1;
+  border-radius: 50%;
   cursor: pointer;
-  opacity: 0.9;
-}
-/* AI 助手入口，贴在搜索按钮左侧，不额外占纵向空间 */
-.ai-btn {
-  position: absolute;
-  right: 46px;
-  top: 12px;
-  font-size: 16px;
-  padding: 4px 6px;
-  cursor: pointer;
-  opacity: 0.9;
-}
-.month-selector {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 16px;
-  margin-bottom: 16px;
-  cursor: pointer;
 }
-.month-text {
+.month-arrow:active {
+  background: var(--active);
+}
+.month-pill {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  font-family: inherit;
   font-size: 17px;
-  font-weight: 600;
+  font-weight: 700;
+  color: var(--text);
+  padding: 4px 6px;
+  border-radius: 10px;
+  cursor: pointer;
+  letter-spacing: -0.2px;
 }
-.arrow {
-  font-size: 24px;
-  opacity: 0.7;
-  line-height: 1;
+.month-pill svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--text-tertiary);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-.summary-cards {
+.head-actions {
   display: flex;
   gap: 8px;
 }
-.summary-item {
-  flex: 1;
-  /* 不设 min-width:0 时卡片会被内容撑破容器 */
-  min-width: 0;
-  text-align: center;
-  background: rgba(255, 255, 255, 0.16);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 14px;
-  padding: 11px 6px;
+.icon-btn {
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.15s;
 }
-.summary-item .label {
-  font-size: 12px;
-  opacity: 0.85;
-  margin-bottom: 5px;
+.icon-btn:active {
+  transform: scale(0.94);
 }
-.summary-item .value {
-  /* 窄屏自动缩字号，超大金额再截断兜底 */
-  font-size: clamp(14px, 4vw, 17px);
-  font-weight: 700;
-  letter-spacing: -0.3px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.icon-btn svg {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-.summary-item .value.expense { color: #FFB3B3; }
-.summary-item .value.income { color: #B3FFD1; }
+/* AI 入口沿用乌龟品牌绿，作为整体蓝色界面里的小亮点 */
+.icon-btn.ai {
+  background: linear-gradient(135deg, #00C48E 0%, #00A87A 100%);
+  border-color: transparent;
+  color: #fff;
+  box-shadow: 0 8px 18px -8px rgba(0, 196, 142, 0.6);
+}
 
-/* 预算提示条 */
-.budget-tip {
+/* 深色 Hero 卡：主数字突出，收入 / 结余降级为次级信息 */
+.hero {
+  margin: 4px 16px 18px;
+  padding: 20px 20px 18px;
+  border-radius: 26px;
+  background: var(--hero-grad);
+  color: #fff;
+  box-shadow: var(--shadow-hero);
+  position: relative;
+  overflow: hidden;
+}
+.hero::after {
+  content: '';
+  position: absolute;
+  right: -70px;
+  top: -90px;
+  width: 190px;
+  height: 190px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(94, 234, 212, 0.28) 0%, rgba(94, 234, 212, 0) 70%);
+  pointer-events: none;
+}
+.hero-label {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.6);
+  letter-spacing: 0.3px;
+}
+.hero-amount {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  margin-top: 6px;
+  font-size: 36px;
+  font-weight: 750;
+  letter-spacing: -1.4px;
+  line-height: 1.15;
+}
+.hero-amount .cur {
+  font-size: 20px;
+  font-weight: 600;
+  opacity: 0.72;
+  letter-spacing: 0;
+}
+.hero-meta {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+.hero-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.hero-meta .k {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.55);
+}
+.hero-meta .v {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+}
+.hero-meta .v.mint {
+  color: #7BF0C8;
+}
+.meta-sep {
+  width: 1px;
+  height: 24px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* 卡内提示条（预算 / 待报销 / 待报销夹条） */
+.hero-tip {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin-top: 12px;
-  padding: 9px 12px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.16);
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.1);
   font-size: 12px;
+  color: rgba(255, 255, 255, 0.92);
   cursor: pointer;
 }
 .budget-pct {
@@ -497,27 +660,14 @@ onUnmounted(() => stopAfterEach())
   opacity: 0.9;
 }
 /* 用掉八成：换成琥珀色，提醒但还不至于报警 */
-.budget-tip.warn {
-  background: rgba(255, 196, 61, 0.26);
-  border: 1px solid rgba(255, 214, 102, 0.5);
+.hero-tip.warn {
+  background: rgba(245, 158, 11, 0.22);
+  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.35);
 }
 /* 已超支：换成红色，和超支金额形成一致的警示语义 */
-.budget-tip.over {
-  background: rgba(255, 92, 92, 0.3);
-  border: 1px solid rgba(255, 148, 148, 0.55);
-}
-/* 待报销汇总条：与预算提示同一条视觉语言 */
-.reimburse-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 8px;
-  padding: 9px 12px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.16);
-  font-size: 12px;
-  cursor: pointer;
+.hero-tip.over {
+  background: rgba(229, 72, 77, 0.26);
+  box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.4);
 }
 .reimburse-more {
   flex-shrink: 0;
@@ -525,20 +675,63 @@ onUnmounted(() => stopAfterEach())
   opacity: 0.9;
 }
 
+/* 流水分组：按日一张圆角卡片 */
+.transaction-list {
+  padding-bottom: 8px;
+}
+.day-section {
+  margin-bottom: 4px;
+}
 .date-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 10px 16px;
-  font-size: 13px;
+  padding: 12px 20px 8px;
+  font-size: 12px;
+  font-weight: 600;
   color: var(--text-secondary);
-  background: var(--bg);
-  position: sticky;
-  top: 0;
-  z-index: 5;
 }
 .day-total {
-  font-size: 12px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+.day-card {
+  margin: 0 16px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
+}
+/* 金额列：金额在上、变化后的余额在右下角 */
+.amount-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex-shrink: 0;
+  margin-left: 8px;
+}
+.amount-box .amount {
+  margin-left: 0;
+}
+.balance-after {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+/* 首屏骨架：数据未回时占位，避免空态闪一下再跳出列表 */
+.sk-list {
+  margin: 8px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sk-row {
+  height: 64px;
+  border-radius: var(--radius-lg);
 }
 
 /* 报销状态与标签 */
@@ -551,8 +744,8 @@ onUnmounted(() => stopAfterEach())
   vertical-align: middle;
 }
 .reimburse-tag.pending {
-  background: #FFF4E0;
-  color: #C77C00;
+  background: var(--warning-light);
+  color: var(--warning-text);
 }
 .reimburse-tag.done {
   background: var(--success-light);
@@ -569,6 +762,16 @@ onUnmounted(() => stopAfterEach())
   background: var(--primary-light);
   color: var(--primary);
 }
+.refund-tag {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 4px;
+  margin-left: 6px;
+  vertical-align: middle;
+  background: var(--success-light);
+  color: var(--success);
+}
 .tag-row {
   display: flex;
   flex-wrap: wrap;
@@ -579,7 +782,7 @@ onUnmounted(() => stopAfterEach())
   font-size: 10px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: var(--bg);
+  background: var(--fill);
   color: var(--text-secondary);
 }
 

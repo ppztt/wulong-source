@@ -9,14 +9,15 @@
     <!-- 第一步：选文件 -->
     <template v-if="stage === 'pick'">
       <div class="intro">
-        <div class="intro-title">从其他 App 迁移</div>
+        <div class="intro-title">从其他 App 迁移 / 恢复备份</div>
         <div class="intro-text">
           在原来那个记账 App 里把流水导出成 CSV，选这个文件即可。会先解析预览，确认后才写入。
+          如果是乌龙记账自己的 JSON 备份，同样选它：会走「恢复」流程（覆盖当前数据）。
         </div>
       </div>
 
       <div class="pick-area">
-        <div class="pick-btn" @click="pickFile">选择 CSV 文件</div>
+        <div class="pick-btn" @click="pickFile">选择 CSV / JSON 备份文件</div>
         <div class="wechat-tip">
           文件在微信里时不用先存下来：点开文件 → 右上角「···」→ 用其他应用打开 → 选「乌龙记账」，会直接跳到这一步。
         </div>
@@ -24,7 +25,7 @@
           ref="fileInput"
           class="file-input"
           type="file"
-          accept=".csv,text/csv,text/plain"
+          accept=".csv,.json,text/csv,text/plain,application/json"
           @change="onFileChange"
         />
       </div>
@@ -34,6 +35,64 @@
         <div class="tip">· 同名账户与分类会复用，不会重复创建</div>
         <div class="tip">· 完全相同的历史流水会自动跳过</div>
         <div class="tip">· 账户期初为 0，导入后需要校准一次真实余额</div>
+      </div>
+    </template>
+
+    <!-- JSON 备份：只能整体恢复，和 CSV 的追加导入分开走 -->
+    <template v-else-if="stage === 'backup'">
+      <div class="card">
+        <div class="card-head">
+          <span>检测到备份文件</span>
+          <span class="src-tag">JSON 备份 v{{ backupSummary.version }}</span>
+        </div>
+        <div class="stat-row">
+          <div class="stat">
+            <div class="stat-value">{{ backupSummary.accounts }}</div>
+            <div class="stat-label">账户</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">{{ backupSummary.categories }}</div>
+            <div class="stat-label">分类</div>
+          </div>
+          <div class="stat">
+            <div class="stat-value">{{ backupSummary.transactions }}</div>
+            <div class="stat-label">流水</div>
+          </div>
+        </div>
+        <div class="range-line">
+          导出时间：{{ backupSummary.exportDate || '未知' }}
+          <template v-if="backupSummary.tags"> · 含 {{ backupSummary.tags }} 个标签</template>
+        </div>
+      </div>
+
+      <div class="notice notice-warn">
+        恢复会用备份里的数据<strong>替换</strong>当前账本的全部账户、分类与流水，本机现有记录不会保留。
+      </div>
+
+      <div class="action-bar">
+        <div class="primary-btn" :class="{ disabled: restoring }" @click="doRestore">
+          {{ restoring ? '正在恢复…' : `恢复这 ${backupSummary.transactions} 条流水` }}
+        </div>
+      </div>
+      <div class="action-bar">
+        <div class="ghost-btn" @click="reset">取消</div>
+      </div>
+    </template>
+
+    <!-- 恢复结果 -->
+    <template v-else-if="stage === 'restored'">
+      <div class="done-card">
+        <div class="done-icon">✅</div>
+        <div class="done-title">恢复完成</div>
+        <div class="done-sub">{{ backupSummary.accounts }} 个账户 · {{ backupSummary.transactions }} 条流水</div>
+      </div>
+
+      <div class="notice">
+        账户、分类、流水、预算、周期、分期、标签、自选行情与工资配置都已换成备份里的内容。建议先去首页看一笔账确认无误。
+      </div>
+
+      <div class="action-bar">
+        <div class="primary-btn" @click="$router.replace('/')">去首页</div>
       </div>
     </template>
 
@@ -201,10 +260,10 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import {
   getAccounts, getCategories, getTransactions,
-  createAccount, createCategory, createTransactionsBatch
+  createAccount, createCategory, createTransactionsBatch, importAllData
 } from '../db'
 import { parseImportText, recordKeyOf, decodeBytes } from '../utils/importer'
 import {
@@ -226,6 +285,11 @@ const existingAccountNames = ref(new Set())
 const existingCategoryKeys = ref(new Set())
 const dupCount = ref(0)
 const importResult = ref({ inserted: 0, skippedDup: 0, accountsCreated: 0, categoriesCreated: 0, accountRows: [] })
+
+// JSON 备份走「恢复」，与 CSV 的追加导入是两条不同的路，状态分开存
+const backupData = ref(null)
+const backupSummary = ref({ accounts: 0, categories: 0, transactions: 0, tags: 0, exportDate: '', version: 0 })
+const restoring = ref(false)
 
 // AI 分类归并：把「餐饮美食」这类外部分类名并到已有的「餐饮」上
 // 空对象表示不做归并，导入时按原名新建
@@ -355,7 +419,53 @@ function reset() {
   stage.value = 'pick'
   parsed.value = null
   dupCount.value = 0
+  backupData.value = null
   if (fileInput.value) fileInput.value.value = ''
+}
+
+// ========== JSON 备份 ==========
+// 备份只能「整体恢复」：要是当 CSV 追加进去，同一批流水会再写一遍，余额直接翻倍
+function looksLikeBackup(text) {
+  return String(text || '').trimStart().startsWith('{')
+}
+
+function openBackup(text) {
+  let data = null
+  try {
+    data = JSON.parse(String(text || ''))
+  } catch {
+    data = null
+  }
+  const valid = !!data && !!data.version &&
+    Array.isArray(data.accounts) && Array.isArray(data.categories) && Array.isArray(data.transactions)
+  if (!valid) {
+    showError('这个 JSON 不是乌龙记账的备份，确认一下选的是「导出账单」生成的那个文件')
+    return
+  }
+
+  backupData.value = data
+  backupSummary.value = {
+    accounts: data.accounts.length,
+    categories: data.categories.length,
+    transactions: data.transactions.length,
+    tags: (data.tags || []).length,
+    exportDate: String(data.exportDate || '').replace('T', ' ').slice(0, 16),
+    version: data.version
+  }
+  stage.value = 'backup'
+}
+
+async function doRestore() {
+  if (restoring.value || !backupData.value) return
+  restoring.value = true
+  try {
+    await importAllData(backupData.value)
+    stage.value = 'restored'
+  } catch (e) {
+    showError('恢复失败：' + (e.message || e))
+  } finally {
+    restoring.value = false
+  }
 }
 
 // 这类导出常见 UTF-16 LE 带 BOM，交给解码器按 BOM 判断
@@ -372,6 +482,12 @@ async function onFileChange(event) {
 
 // 解析并生成预览：文件选择器和「从其他应用打开」两条路都走这里
 async function applyText(text) {
+  // 备份 JSON 走恢复流程（会覆盖数据），不能交给 CSV 解析器
+  if (looksLikeBackup(text)) {
+    openBackup(text)
+    return
+  }
+
   try {
     const result = parseImportText(text)
     if (result.records.length === 0) {
@@ -415,6 +531,14 @@ async function applyText(text) {
 onMounted(async () => {
   if (!pendingImportText.value) return
   const text = pendingImportText.value
+  pendingImportText.value = ''
+  await applyText(text)
+})
+
+// 已经停在导入页时又收到新文件：App.vue 不会重复跳转，这里必须自己接住，
+// 否则用户在微信里点「用其他应用打开」后界面毫无反应
+watch(pendingImportText, async (text) => {
+  if (!text) return
   pendingImportText.value = ''
   await applyText(text)
 })
@@ -747,7 +871,7 @@ async function doImport() {
 }
 .notice-warn {
   background: var(--warning-light);
-  color: #A15C00;
+  color: var(--warning-text);
 }
 
 /* 结果页 */

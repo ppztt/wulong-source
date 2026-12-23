@@ -1,6 +1,6 @@
 <template>
   <div class="budgets-page">
-    <div class="page-header">预算</div>
+    <div class="page-header tab-header">预算</div>
 
     <div v-if="loading" class="empty-state">
       <div class="text">加载中…</div>
@@ -21,7 +21,7 @@
       <div
         v-if="totalBudget"
         class="overview-card clickable"
-        :class="statusOf(totalProgress.percent)"
+        :class="[statusOf(totalProgress.percent), { paused: !totalBudget.enabled }]"
         @click="openEdit(totalBudgetItem.budget)"
       >
         <div class="overview-top">
@@ -29,6 +29,7 @@
             <div class="overview-label">
               {{ periodLabel(totalBudget.period) }}总预算
               <span v-if="totalBudget.carry_over" class="carry-tag">结转</span>
+              <span v-if="!totalBudget.enabled" class="carry-tag paused-tag">已暂停</span>
             </div>
             <div class="overview-amount">¥{{ fmt(totalProgress.used) }}</div>
             <div class="overview-sub">
@@ -58,6 +59,14 @@
               : `超支 ¥${fmt(-totalProgress.remaining)}` }}
           </span>
         </div>
+        <div class="overview-daily">
+          <template v-if="totalBudget.enabled">
+            {{ totalProgress.remaining > 0
+              ? `剩余 ${totalProgress.daysLeft} 天 · 日均可用 ¥${fmt(totalProgress.dailyAvailable)}`
+              : '已超出预算，建议控制支出' }}
+          </template>
+          <template v-else>预算已暂停，保留配置但不再提醒</template>
+        </div>
       </div>
 
       <div v-else class="intro-card">
@@ -78,6 +87,7 @@
         v-for="item in categoryBudgets"
         :key="item.budget.id"
         class="budget-card"
+        :class="{ paused: !item.budget.enabled }"
         @click="openEdit(item.budget)"
       >
         <div class="card-head">
@@ -86,6 +96,7 @@
             <div class="card-title">
               {{ budgetTitle(item.budget) }}
               <span v-if="item.budget.carry_over" class="carry-tag light">结转</span>
+              <span v-if="!item.budget.enabled" class="carry-tag light paused-tag">已暂停</span>
             </div>
             <div class="card-sub">{{ budgetSub(item.budget) }}</div>
           </div>
@@ -110,6 +121,14 @@
               ? `剩余 ¥${fmt(item.progress.remaining)}`
               : `超支 ¥${fmt(-item.progress.remaining)}` }}
           </span>
+        </div>
+        <div class="card-daily">
+          <template v-if="item.budget.enabled">
+            {{ item.progress.remaining > 0
+              ? `剩余 ${item.progress.daysLeft} 天 · 日均可用 ¥${fmt(item.progress.dailyAvailable)}`
+              : '已超出预算，建议控制支出' }}
+          </template>
+          <template v-else>预算已暂停，保留配置但不再提醒</template>
         </div>
       </div>
 
@@ -186,6 +205,16 @@
               <div class="switch" :class="{ on: form.carry_over }"><span></span></div>
             </div>
           </div>
+
+          <div class="form-group">
+            <div class="switch-row" @click="form.enabled = form.enabled ? 0 : 1">
+              <div class="switch-info">
+                <div class="switch-title">启用预算</div>
+                <div class="switch-desc">关闭后保留配置和进度，但首页提示与记账预警不再统计它</div>
+              </div>
+              <div class="switch" :class="{ on: form.enabled }"><span></span></div>
+            </div>
+          </div>
         </div>
 
         <div class="modal-actions">
@@ -231,6 +260,7 @@ const form = reactive({
   period: 'monthly',
   name: '',
   carry_over: 0,
+  enabled: 1,
   start_date: todayStr()
 })
 
@@ -247,7 +277,8 @@ const computedBudgets = computed(() =>
 const totalBudgetItem = computed(() => computedBudgets.value.find(i => i.budget.scope === 'total'))
 const totalBudget = computed(() => totalBudgetItem.value?.budget || null)
 const totalProgress = computed(() => totalBudgetItem.value?.progress || {
-  used: 0, available: 0, remaining: 0, percent: 0, carry: 0, range: { start: '', end: '' }
+  used: 0, available: 0, remaining: 0, percent: 0, carry: 0,
+  daysLeft: 1, daysTotal: 1, dailyAvailable: 0, range: { start: '', end: '' }
 })
 const categoryBudgets = computed(() => computedBudgets.value.filter(i => i.budget.scope === 'category'))
 // 总预算理论上只有一条。早期版本里可以重复新建，导致页面只显示第一条、
@@ -333,6 +364,7 @@ function resetForm() {
   form.period = 'monthly'
   form.name = ''
   form.carry_over = 0
+  form.enabled = 1
   form.start_date = todayStr()
   editingId.value = null
 }
@@ -353,6 +385,7 @@ function openEdit(budget) {
   form.period = budget.period
   form.name = budget.name || ''
   form.carry_over = budget.carry_over
+  form.enabled = Number(budget.enabled) === 0 ? 0 : 1
   form.start_date = budget.start_date || todayStr()
   showModal.value = true
 }
@@ -367,8 +400,8 @@ async function loadData() {
   try {
     const [b, t, c] = await Promise.all([getBudgets(), getTransactions(), getCategories()])
     budgets.value = b
-    // 自动生成的盈亏账单不是消费行为，计入预算会让基金亏损直接顶爆额度
-    transactions.value = t.filter(item => !item.auto_source)
+    // 自动盈亏账单由 budgetProgress 内部统一排除，这里保留全量流水
+    transactions.value = t
     categories.value = c
   } catch (e) {
     showToast('加载失败: ' + e.message)
@@ -391,6 +424,7 @@ async function save() {
       amount,
       period: form.period,
       carry_over: form.carry_over,
+      enabled: form.enabled,
       start_date: form.start_date
     })
     closeModal()
@@ -427,13 +461,27 @@ onMounted(loadData)
   padding-bottom: 8px;
 }
 
-/* 总预算卡片 */
+/* 总预算卡片：同首页 / 账户页的深色 Hero 视觉 */
 .overview-card {
-  margin: 12px 16px;
-  border-radius: 14px;
-  padding: 16px;
-  background: linear-gradient(135deg, #4A90D9, #5FA8E8);
+  position: relative;
+  overflow: hidden;
+  margin: 4px 16px 14px;
+  border-radius: 26px;
+  padding: 20px;
+  background: var(--hero-grad);
   color: #fff;
+  box-shadow: var(--shadow-hero);
+}
+.overview-card::after {
+  content: '';
+  position: absolute;
+  right: -64px;
+  top: -84px;
+  width: 180px;
+  height: 180px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(94, 234, 212, 0.26) 0%, rgba(94, 234, 212, 0) 70%);
+  pointer-events: none;
 }
 /* 总预算卡可点击进编辑，给一点按压反馈 */
 .overview-card.clickable {
@@ -442,7 +490,7 @@ onMounted(loadData)
 }
 .overview-card.clickable:active {
   transform: scale(0.99);
-  box-shadow: 0 4px 14px rgba(74, 144, 217, 0.3);
+  box-shadow: 0 10px 24px rgba(10, 18, 32, 0.3);
 }
 
 /* 重复总预算提示：历史脏数据，给一键清理 */
@@ -454,9 +502,9 @@ onMounted(loadData)
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--warning-light);
-  border: 1px solid #FBE0B0;
+  border: 1px solid var(--warning-border);
   font-size: 12px;
-  color: #A15C00;
+  color: var(--warning-text);
 }
 .dup-action {
   font-weight: 600;
@@ -464,10 +512,10 @@ onMounted(loadData)
   cursor: pointer;
 }
 .overview-card.warn {
-  background: linear-gradient(135deg, #E0932F, #F0AC4C);
+  background: linear-gradient(135deg, #B26A00 0%, #E08A1E 100%);
 }
 .overview-card.over {
-  background: linear-gradient(135deg, #D0453A, #E5675C);
+  background: linear-gradient(135deg, #B3272E 0%, #E5484D 100%);
 }
 .overview-top {
   display: flex;
@@ -480,9 +528,10 @@ onMounted(loadData)
   opacity: 0.9;
 }
 .overview-amount {
-  font-size: 26px;
-  font-weight: 700;
-  margin: 4px 0 2px;
+  font-size: 30px;
+  font-weight: 750;
+  letter-spacing: -1px;
+  margin: 5px 0 3px;
 }
 .overview-sub {
   font-size: 12px;
@@ -511,6 +560,23 @@ onMounted(loadData)
 }
 .overview-foot .remain {
   font-weight: 600;
+}
+.overview-daily {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.72);
+}
+.overview-card.paused {
+  filter: saturate(0.55);
+}
+.paused-tag {
+  background: rgba(255, 255, 255, 0.22) !important;
+  color: inherit !important;
+}
+.budget-card.paused {
+  opacity: 0.76;
 }
 
 .carry-tag {
@@ -570,11 +636,12 @@ onMounted(loadData)
 
 /* 分类预算卡片 */
 .budget-card {
-  margin: 8px 16px;
-  padding: 14px;
+  margin: 10px 16px;
+  padding: 16px;
   background: var(--card);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-sm);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
 }
 .card-head {
   display: flex;
@@ -623,19 +690,19 @@ onMounted(loadData)
 }
 
 .progress-track {
-  height: 6px;
-  border-radius: 3px;
-  background: var(--bg);
+  height: 8px;
+  border-radius: 4px;
+  background: var(--fill);
   overflow: hidden;
-  margin: 12px 0 8px;
+  margin: 14px 0 10px;
 }
 .progress-fill {
   height: 100%;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--primary);
   transition: width 0.3s;
 }
-.progress-fill.warn { background: #F5A623; }
+.progress-fill.warn { background: var(--warning); }
 .progress-fill.over { background: var(--danger); }
 
 .card-foot {
@@ -649,94 +716,25 @@ onMounted(loadData)
   font-weight: 600;
 }
 .card-foot .percent.ok { color: var(--primary); }
-.card-foot .percent.warn { color: #F5A623; }
+.card-foot .percent.warn { color: var(--warning); }
 .card-foot .percent.over { color: var(--danger); }
-.card-foot .remain.warn { color: #F5A623; }
+.card-foot .remain.warn { color: var(--warning); }
 .card-foot .remain.over { color: var(--danger); }
+.card-daily {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
 
-/* 弹窗与分段控件 */
-.segmented {
-  display: flex;
-  background: var(--bg);
-  border-radius: 10px;
-  padding: 3px;
-}
-.segmented .seg {
-  flex: 1;
-  text-align: center;
-  padding: 9px 4px;
-  border-radius: 8px;
-  font-size: 13px;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: all 0.2s;
-}
-.segmented .seg.active {
-  background: var(--primary);
-  color: #fff;
-}
-.chip-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.chip {
-  padding: 6px 12px;
-  border-radius: 16px;
-  background: var(--bg);
-  font-size: 13px;
-  border: 2px solid transparent;
-  cursor: pointer;
-  transition: all 0.2s;
-}
-.chip-active {
-  border-color: var(--primary);
-  background: var(--primary-light);
-  color: var(--primary);
-}
-/* 多选计数：让用户一眼看出这条预算管了几个分类 */
+/* 多选计数：让用户一眼看出这条预算管了几个分类（分段/胶囊/开关基础样式见全局） */
 .picked-count {
   margin-left: 6px;
   font-size: 11px;
   font-weight: 400;
   color: var(--primary);
 }
-.field-hint {
-  margin-top: 8px;
-  font-size: 12px;
-  color: var(--text-secondary);
-  line-height: 1.5;
-}
-
-.switch-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  cursor: pointer;
-}
-.switch-info { flex: 1; }
-.switch-title { font-size: 14px; font-weight: 500; }
-.switch-desc { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
-.switch {
-  width: 46px;
-  height: 26px;
-  border-radius: 13px;
-  background: #d8dde3;
-  padding: 3px;
-  transition: background 0.2s;
-  flex-shrink: 0;
-}
-.switch span {
-  display: block;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: #fff;
-  transition: transform 0.2s;
-}
-.switch.on { background: var(--primary); }
-.switch.on span { transform: translateX(20px); }
 
 .modal-content {
   display: flex;

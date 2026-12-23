@@ -17,10 +17,12 @@
       <div class="text">暂无分类，点击右下角添加</div>
     </div>
 
-    <div v-for="cat in filteredCategories" :key="cat.id" class="list-item" @click="openEdit(cat)">
-      <div class="icon" style="background: var(--primary-light);">{{ cat.icon }}</div>
-      <div class="info">
-        <div class="title">{{ cat.name }}</div>
+    <div v-if="filteredCategories.length" class="cat-card">
+      <div v-for="cat in filteredCategories" :key="cat.id" class="list-item" @click="openEdit(cat)">
+        <div class="icon" style="background: var(--primary-light);">{{ cat.icon }}</div>
+        <div class="info">
+          <div class="title">{{ cat.name }}</div>
+        </div>
       </div>
     </div>
 
@@ -38,15 +40,7 @@
 
         <div class="form-group">
           <label class="form-label">图标</label>
-          <div class="icon-picker">
-            <span
-              v-for="icon in iconOptions"
-              :key="icon"
-              class="icon-option"
-              :class="{ selected: form.icon === icon }"
-              @click="form.icon = icon"
-            >{{ icon }}</span>
-          </div>
+          <IconPicker v-model="form.icon" :groups="iconGroups" raw />
         </div>
 
         <div style="display: flex; gap: 12px; padding: 0 16px; margin-top: 16px;">
@@ -74,6 +68,7 @@
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue'
 import { getCategories, createCategory, updateCategory, deleteCategory } from '../db'
+import IconPicker from '../components/IconPicker.vue'
 
 const categories = ref([])
 const activeType = ref('expense')
@@ -82,10 +77,69 @@ const editingId = ref(null)
 const confirmDel = ref(false)
 const toastMsg = ref('')
 
-const iconOptions = [
-  '🍜', '🚗', '🛒', '🏠', '📱', '👔', '💊', '🎮', '📚', '✈️',
-  '🎁', '🐱', '💡', '📦', '🎵', '🏥', '🎓', '🍎', '☕', '🎬',
-  '💼', '💰', '📈', '🏦', '🎯', '💵', '🪙', '💎', '🤝', '🎉'
+// 分类图标按场景分组，选的时候先想「这笔算什么」而不是在 30 个 emoji 里翻
+const iconGroups = [
+  {
+    key: 'food',
+    label: '餐饮',
+    items: [
+      { value: '🍜', label: '餐饮' },
+      { value: '🍎', label: '水果' },
+      { value: '☕', label: '咖啡' }
+    ]
+  },
+  {
+    key: 'daily',
+    label: '出行购物',
+    items: [
+      { value: '🚗', label: '交通' },
+      { value: '🛒', label: '购物' },
+      { value: '👔', label: '服饰' },
+      { value: '✈️', label: '旅行' },
+      { value: '📦', label: '包裹' }
+    ]
+  },
+  {
+    key: 'home',
+    label: '居家健康',
+    items: [
+      { value: '🏠', label: '住房' },
+      { value: '📱', label: '通讯' },
+      { value: '💡', label: '水电' },
+      { value: '🐱', label: '宠物' },
+      { value: '💊', label: '药品' },
+      { value: '🏥', label: '医疗' }
+    ]
+  },
+  {
+    key: 'fun',
+    label: '学习娱乐',
+    items: [
+      { value: '📚', label: '学习' },
+      { value: '🎓', label: '教育' },
+      { value: '🎮', label: '娱乐' },
+      { value: '🎵', label: '音乐' },
+      { value: '🎬', label: '电影' },
+      { value: '🎉', label: '聚会' },
+      { value: '🎁', label: '礼物' }
+    ]
+  },
+  {
+    key: 'money',
+    label: '工作金融',
+    items: [
+      { value: '💼', label: '工作' },
+      { value: '💰', label: '工资' },
+      { value: '📈', label: '投资' },
+      { value: '💎', label: '理财' },
+      { value: '🏦', label: '银行' },
+      { value: '🎯', label: '奖励' },
+      { value: '💵', label: '现金' },
+      { value: '🪙', label: '零钱' },
+      { value: '🤝', label: '人情' },
+      { value: '📌', label: '其他' }
+    ]
+  }
 ]
 
 const form = reactive({ name: '', icon: '📌', type: 'expense' })
@@ -134,15 +188,16 @@ async function save() {
     showToast('请输入分类名称')
     return
   }
+  const wasEditing = !!editingId.value
   try {
-    if (editingId.value) {
+    if (wasEditing) {
       await updateCategory({ ...form, id: editingId.value })
     } else {
       await createCategory(form)
     }
     closeModal()
     await loadData()
-    showToast(editingId.value ? '修改成功' : '添加成功')
+    showToast(wasEditing ? '修改成功' : '添加成功')
   } catch (e) {
     showToast('操作失败: ' + e.message)
   }
@@ -190,6 +245,15 @@ onMounted(async () => {
 .categories-page {
   min-height: 100%;
   position: relative;
+  padding-bottom: 96px;
+}
+.cat-card {
+  margin: 4px 16px 16px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
 }
 /* 二级页统一模式：标题居中、返回固定在左侧 */
 .page-header {
@@ -207,27 +271,5 @@ onMounted(async () => {
   font-weight: 400;
   cursor: pointer;
   padding: 4px 8px;
-}
-.icon-picker {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.icon-option {
-  width: 44px;
-  height: 44px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 22px;
-  border-radius: 10px;
-  background: var(--bg);
-  cursor: pointer;
-  border: 2px solid transparent;
-  transition: all 0.2s;
-}
-.icon-option.selected {
-  border-color: var(--primary);
-  background: var(--primary-light);
 }
 </style>

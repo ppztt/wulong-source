@@ -3,7 +3,9 @@
     <div class="page-header">
       <span class="back-btn" @click="$router.back()">← 返回</span>
       <span>行情</span>
-      <span class="refresh-btn" :class="{ spinning: refreshing }" @click="refreshAll(true)">⟳</span>
+      <span class="refresh-btn" :class="{ spinning: refreshing }" aria-label="刷新行情" @click="refreshAll(true)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7" /><path d="M20 5v6h-6" /></svg>
+      </span>
     </div>
 
     <!-- 黄金 -->
@@ -52,30 +54,43 @@
       <div class="text">添加基金后可查看最新净值与涨跌幅</div>
     </div>
 
-    <div v-for="item in watchlist" :key="item.code" class="fund-item">
-      <div class="fund-info">
-        <div class="fund-name">{{ quotes[item.code]?.name || item.name }}</div>
-        <div class="fund-meta">
-          {{ item.code }}
-          <template v-if="quotes[item.code]">
-            · {{ quotes[item.code].isEstimate ? '估值' : '净值' }}
-            {{ quotes[item.code].quoteTime || quotes[item.code].navDate }}
-          </template>
-          <template v-else-if="errors[item.code]"> · {{ errors[item.code] }}</template>
-          <template v-else> · 加载中…</template>
+    <div v-if="watchlist.length" class="fund-card">
+      <div v-for="item in watchlist" :key="item.code" class="fund-item">
+        <div class="fund-info">
+          <div class="fund-name">{{ quotes[item.code]?.name || item.name }}</div>
+          <div class="fund-meta">
+            {{ item.code }}
+            <template v-if="quotes[item.code]">
+              · {{ quotes[item.code].isEstimate ? '估值' : '净值' }}
+              {{ quotes[item.code].quoteTime || quotes[item.code].navDate }}
+            </template>
+            <template v-else-if="errors[item.code]"> · {{ errors[item.code] }}</template>
+            <template v-else> · 加载中…</template>
+          </div>
         </div>
-      </div>
-      <div class="fund-right">
-        <div class="fund-price">{{ quotes[item.code] ? fundPrice(quotes[item.code].price) : '--' }}</div>
-        <div class="fund-chg" :class="changeClass(quotes[item.code]?.changePercent)">
-          {{ quotes[item.code] ? percentText(quotes[item.code].changePercent) : '--' }}
+        <div class="fund-right">
+          <div class="fund-price">{{ quotes[item.code] ? fundPrice(quotes[item.code].price) : '--' }}</div>
+          <div class="fund-chg" :class="changeClass(quotes[item.code]?.changePercent)">
+            {{ quotes[item.code] ? percentText(quotes[item.code].changePercent) : '--' }}
+          </div>
         </div>
+        <span class="remove-btn" @click="askRemove(item)">×</span>
       </div>
-      <span class="remove-btn" @click="removeFund(item.code)">×</span>
     </div>
 
     <div class="footnote">
       {{ staleTip || '金价数据来自新浪财经，基金数据来自天天基金，仅供参考，不构成投资建议' }}
+    </div>
+
+    <!-- 移除确认：× 紧挨着净值，误触就直接丢自选太激进，先问一声 -->
+    <div v-if="pendingRemove" class="confirm-dialog" @click.self="pendingRemove = null">
+      <div class="confirm-box">
+        <div class="msg">移除自选基金「{{ quotes[pendingRemove.code]?.name || pendingRemove.name }}（{{ pendingRemove.code }}）」吗？<br/>之后可随时输代码重新添加</div>
+        <div class="actions">
+          <button class="btn btn-outline" @click="pendingRemove = null">取消</button>
+          <button class="btn btn-danger" @click="doRemove">移除</button>
+        </div>
+      </div>
     </div>
 
     <div v-if="toastMsg" class="toast">{{ toastMsg }}</div>
@@ -103,6 +118,7 @@ const errors = reactive({})
 const inputCode = ref('')
 const adding = ref(false)
 const toastMsg = ref('')
+const pendingRemove = ref(null)
 
 const staleTip = computed(() => {
   const list = [gold.value, ...Object.values(quotes)]
@@ -197,7 +213,14 @@ async function addFund() {
   }
 }
 
-function removeFund(code) {
+function askRemove(item) {
+  pendingRemove.value = item
+}
+
+function doRemove() {
+  const code = pendingRemove.value?.code
+  pendingRemove.value = null
+  if (!code) return
   watchlist.value = watchlist.value.filter(item => item.code !== code)
   saveWatchlist(watchlist.value)
   delete quotes[code]
@@ -228,12 +251,30 @@ onMounted(() => {
 }
 .refresh-btn {
   position: absolute;
-  right: 14px;
+  right: 12px;
   top: 50%;
   transform: translateY(-50%);
-  font-size: 18px;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
   cursor: pointer;
-  padding: 4px 8px;
+  padding: 0;
+}
+.refresh-btn svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .refresh-btn.spinning {
   animation: spin 1s linear infinite;
@@ -242,13 +283,27 @@ onMounted(() => {
   to { transform: translateY(-50%) rotate(360deg); }
 }
 
+/* 金价卡：同其它 Hero 的深色底，用金色点缀突出“黄金”身份 */
 .gold-card {
-  margin: 12px 16px;
-  padding: 18px 18px 16px;
-  border-radius: 14px;
-  background: linear-gradient(135deg, #F8D07B 0%, #E9A93F 100%);
-  color: #4A2F00;
-  box-shadow: 0 4px 14px rgba(233, 169, 63, 0.3);
+  position: relative;
+  overflow: hidden;
+  margin: 6px 16px 14px;
+  padding: 20px;
+  border-radius: 26px;
+  background: var(--hero-grad);
+  color: #fff;
+  box-shadow: var(--shadow-hero);
+}
+.gold-card::after {
+  content: '';
+  position: absolute;
+  right: -64px;
+  top: -84px;
+  width: 180px;
+  height: 180px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(245, 200, 107, 0.3) 0%, rgba(245, 200, 107, 0) 70%);
+  pointer-events: none;
 }
 .gold-head {
   display: flex;
@@ -261,20 +316,21 @@ onMounted(() => {
   font-weight: 600;
 }
 .gold-time {
-  opacity: 0.7;
+  color: rgba(255, 255, 255, 0.6);
   font-size: 12px;
 }
 .gold-price {
   font-size: 34px;
-  font-weight: 700;
+  font-weight: 750;
   margin: 10px 0 6px;
-  letter-spacing: 0.5px;
+  letter-spacing: -0.8px;
+  color: #F5C86B;
 }
 .gold-price .unit {
   font-size: 14px;
   font-weight: 500;
   margin-left: 4px;
-  opacity: 0.7;
+  color: rgba(255, 255, 255, 0.6);
 }
 .gold-change {
   display: flex;
@@ -287,19 +343,19 @@ onMounted(() => {
 }
 .gold-sub {
   font-size: 12px;
-  opacity: 0.75;
+  color: rgba(255, 255, 255, 0.62);
 }
 .gold-error {
   padding: 14px 0 6px;
   font-size: 13px;
-  opacity: 0.8;
+  color: rgba(255, 255, 255, 0.7);
 }
 
 .section-title {
   font-size: 13px;
   color: var(--text-secondary);
-  font-weight: 500;
-  padding: 8px 16px 4px;
+  font-weight: 600;
+  padding: 8px 20px 6px;
 }
 
 .add-bar {
@@ -318,12 +374,22 @@ onMounted(() => {
   opacity: 0.6;
 }
 
+.fund-card {
+  margin: 4px 16px 0;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
+}
 .fund-item {
   display: flex;
   align-items: center;
   padding: 14px 16px;
   background: var(--card);
-  border-bottom: 1px solid var(--border);
+}
+.fund-item + .fund-item {
+  border-top: 1px solid var(--divider);
 }
 .fund-info {
   flex: 1;
@@ -370,13 +436,13 @@ onMounted(() => {
 
 .up { color: var(--danger); }
 .down { color: var(--success); }
-.gold-card .up { color: #C0392B; }
-.gold-card .down { color: #1E7B4D; }
+.gold-card .up { color: #FF9E9E; }
+.gold-card .down { color: #7BF0C8; }
 
 .footnote {
   padding: 20px 24px 24px;
   font-size: 11px;
-  color: #B0B7BE;
+  color: var(--text-tertiary);
   text-align: center;
   line-height: 1.6;
 }

@@ -529,10 +529,10 @@ onMounted(async () => {
   color: var(--text);
 }
 
-/* 结果卡 */
+/* 结果卡：与首页 / 账户页同一套深色 Hero 视觉 */
 .result-card {
-  background: linear-gradient(140deg, #4A7CF7 0%, #6B9BFF 60%, #7FB0FF 100%);
-  box-shadow: 0 8px 20px rgba(74, 124, 247, 0.22);
+  background: var(--hero-grad);
+  box-shadow: var(--shadow-hero);
   color: #fff;
 }
 .net-line {
@@ -545,23 +545,23 @@ onMounted(async () => {
   opacity: 0.85;
 }
 .net-value {
-  font-size: 28px;
-  font-weight: 700;
-  letter-spacing: -0.5px;
+  font-size: 30px;
+  font-weight: 750;
+  letter-spacing: -0.8px;
 }
 .result-grid {
   display: flex;
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 14px;
 }
 .result-item {
   flex: 1;
   min-width: 0;
   text-align: center;
-  background: rgba(255, 255, 255, 0.16);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 12px;
-  padding: 8px 2px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 14px;
+  padding: 9px 2px;
 }
 .r-label {
   font-size: 11px;

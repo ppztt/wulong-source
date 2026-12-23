@@ -137,9 +137,10 @@ onMounted(loadData)
 .installment-card {
   background: var(--card);
   margin: 12px 16px;
-  border-radius: var(--radius-md);
-  padding: 14px;
-  box-shadow: var(--shadow-sm);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  padding: 16px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
 }
 .card-head {
   display: flex;
@@ -149,7 +150,7 @@ onMounted(loadData)
 .head-icon {
   width: 40px;
   height: 40px;
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--primary-light);
   display: flex;
   align-items: center;
@@ -197,7 +198,7 @@ onMounted(loadData)
   flex: 1;
   height: 6px;
   border-radius: 3px;
-  background: var(--bg);
+  background: var(--fill);
   overflow: hidden;
 }
 .progress span {

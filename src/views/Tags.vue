@@ -10,12 +10,14 @@
       <div class="text">还没有标签，在下方添加</div>
     </div>
 
-    <div v-for="tag in tags" :key="tag.id" class="list-item">
-      <div class="icon" style="background: var(--primary-light);">🏷️</div>
-      <div class="info">
-        <div class="title">{{ tag.name }}</div>
+    <div v-if="tags.length" class="tag-card">
+      <div v-for="tag in tags" :key="tag.id" class="list-item" @click="openEdit(tag)">
+        <div class="icon" style="background: var(--primary-light);">🏷️</div>
+        <div class="info">
+          <div class="title">{{ tag.name }}</div>
+        </div>
+        <span class="del-btn" @click.stop="askDelete(tag)">删除</span>
       </div>
-      <span class="del-btn" @click="askDelete(tag)">删除</span>
     </div>
 
     <!-- 底部新增 -->
@@ -27,6 +29,21 @@
         @keyup.enter="addTag"
       />
       <button class="btn btn-primary" @click="addTag">添加</button>
+    </div>
+
+    <!-- 重命名弹窗：点标签行进来，和分类编辑保持一致 -->
+    <div v-if="showModal" class="modal-overlay" @click.self="closeModal">
+      <div class="modal-content">
+        <div class="modal-title">编辑标签</div>
+        <div class="form-group">
+          <label class="form-label">名称</label>
+          <input class="form-input" v-model="form.name" maxlength="10" @keyup.enter="saveEdit" />
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-outline" @click="closeModal">取消</button>
+          <button class="btn btn-primary" @click="saveEdit">保存</button>
+        </div>
+      </div>
     </div>
 
     <!-- 删除确认 -->
@@ -45,13 +62,15 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
-import { getTags, createTag, deleteTag } from '../db'
+import { ref, reactive, onMounted } from 'vue'
+import { getTags, createTag, updateTag, deleteTag } from '../db'
 
 const tags = ref([])
 const newName = ref('')
 const pendingDelete = ref(null)
 const toastMsg = ref('')
+const showModal = ref(false)
+const form = reactive({ id: 0, name: '', sort_order: 0 })
 
 function showToast(msg) {
   toastMsg.value = msg
@@ -84,6 +103,33 @@ async function addTag() {
 
 function askDelete(tag) {
   pendingDelete.value = tag
+}
+
+function openEdit(tag) {
+  form.id = Number(tag.id)
+  form.name = tag.name
+  form.sort_order = Number(tag.sort_order) || 0
+  showModal.value = true
+}
+
+function closeModal() {
+  showModal.value = false
+}
+
+async function saveEdit() {
+  const name = form.name.trim()
+  if (!name) {
+    showToast('请输入标签名称')
+    return
+  }
+  try {
+    await updateTag({ id: form.id, name, sort_order: form.sort_order })
+    closeModal()
+    await loadTags()
+    showToast('修改成功')
+  } catch (e) {
+    showToast('修改失败: ' + e.message)
+  }
 }
 
 async function doDelete() {
@@ -129,6 +175,14 @@ onMounted(loadTags)
   padding: 6px 10px;
   cursor: pointer;
   flex-shrink: 0;
+}
+.tag-card {
+  margin: 4px 16px 16px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
 }
 .add-bar {
   position: fixed;

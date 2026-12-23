@@ -25,6 +25,7 @@ import { useRoute, useRouter } from 'vue-router'
 import TabBar from './components/TabBar.vue'
 import { initDB } from './db'
 import { pendingImportText, takePendingFile } from './utils/nativeFile'
+import { consumePendingCapture, consumePendingSharedImage, captureFailed, lastCaptureConsumedAt } from './utils/screenCapture'
 import { installSwipeBack, installNativeBack } from './utils/backNavigation'
 
 const route = useRoute()
@@ -35,9 +36,11 @@ const dbReady = ref(false)
 let disposeSwipe = null
 let disposeNative = null
 
-const hideTabBarRoutes = ['/add', '/edit', '/search', '/tags', '/installments', '/recurring', '/salary', '/interest', '/guide', '/import', '/assistant', '/categories', '/markets']
+const hideTabBarRoutes = ['/add', '/edit', '/search', '/tags', '/installments', '/recurring', '/salary', '/interest', '/guide', '/import', '/assistant', '/categories', '/markets', '/net-worth']
+// 账户明细挂在 /accounts/:id 下：列表页（Tab 根页）保留 TabBar，明细页不留
+const ACCOUNT_DETAIL_RE = /^\/accounts\/[^/]+$/
 watch(() => route.path, (path) => {
-  showTabBar.value = !hideTabBarRoutes.some(r => path.startsWith(r))
+  showTabBar.value = !ACCOUNT_DETAIL_RE.test(path) && !hideTabBarRoutes.some(r => path.startsWith(r))
 }, { immediate: true })
 
 // 外部应用「用乌龙记账打开」文件时，原生侧先落盘再通知；这里读出来交给导入页
@@ -46,6 +49,36 @@ async function consumeIncomingFile() {
   if (!text) return
   pendingImportText.value = text
   if (route.path !== '/import') router.push('/import')
+}
+
+/**
+ * 通知栏磁贴截屏后，原生侧已把图存进 cache 并拉起 App。
+ *
+ * @param fromEvent 事件触发时即使没取到图也要跳转：那说明截图失败（对方页面禁截屏），
+ *                  得让用户在小乌里看到提示，而不是点完磁贴什么都没发生。
+ *                  冷启动主动查询时无图是常态，不能跳。
+ */
+async function consumeScreenCapture(fromEvent) {
+  const image = await consumePendingCapture()
+  if (!image) {
+    if (!fromEvent) return
+    // 另一条路（visibilitychange / 原生事件）刚取走过图：取完即删，这次查不到是常态，不是截屏失败
+    if (Date.now() - lastCaptureConsumedAt < 5000) return
+    captureFailed.value = true
+  }
+  if (route.path !== '/assistant') router.push('/assistant')
+}
+
+// 系统截屏后从分享面板选乌龙记账（ACTION_SEND）：图片已落盘，取出来直接交给小乌识别
+async function consumeSharedImage() {
+  const image = await consumePendingSharedImage()
+  if (!image) return
+  if (route.path !== '/assistant') router.push('/assistant')
+}
+
+// 磁贴发现无障碍没开，会带着这个标记把用户送来开启
+function openCaptureSetup() {
+  if (route.path !== '/settings') router.push('/settings')
 }
 
 onMounted(async () => {
@@ -58,8 +91,13 @@ onMounted(async () => {
 
   // 冷启动时 onCreate 已经落盘，但通知可能早于页面就绪，这里主动查一次
   await consumeIncomingFile()
+  await consumeScreenCapture(false)
+  await consumeSharedImage()
 
   window.addEventListener('wulong-native-file', consumeIncomingFile)
+  window.addEventListener('wulong-screen-capture', onCaptureEvent)
+  window.addEventListener('wulong-shared-image', consumeSharedImage)
+  window.addEventListener('wulong-capture-setup', openCaptureSetup)
   // 应用从后台回到前台再兜一次，避免 onNewIntent 的通知丢失
   document.addEventListener('visibilitychange', onVisible)
 
@@ -79,12 +117,22 @@ onMounted(async () => {
   }
 })
 
+function onCaptureEvent() {
+  consumeScreenCapture(true)
+}
+
 function onVisible() {
-  if (document.visibilityState === 'visible') consumeIncomingFile()
+  if (document.visibilityState !== 'visible') return
+  consumeIncomingFile()
+  consumeScreenCapture(false)
+  consumeSharedImage()
 }
 
 onUnmounted(() => {
   window.removeEventListener('wulong-native-file', consumeIncomingFile)
+  window.removeEventListener('wulong-screen-capture', onCaptureEvent)
+  window.removeEventListener('wulong-shared-image', consumeSharedImage)
+  window.removeEventListener('wulong-capture-setup', openCaptureSetup)
   document.removeEventListener('visibilitychange', onVisible)
   if (disposeSwipe) disposeSwipe()
   if (disposeNative) disposeNative()

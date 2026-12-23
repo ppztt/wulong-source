@@ -114,7 +114,7 @@
 
 <script setup>
 import { ref, onMounted } from 'vue'
-import { getAccounts, getTransactions, getCategories, createCategory, createTransaction, updateAccount } from '../db'
+import { getAccounts, getTransactions, getCategories, createCategory, createTransaction, patchAccount } from '../db'
 import { fetchMoneyFundQuote, fetchMoneyFundHistory } from '../api/market'
 import AppIcon from '../components/AppIcon.vue'
 import {
@@ -245,11 +245,9 @@ async function settle(item) {
       note: `${item.quote?.name || '货币基金'}收益 ${item.pendingRangeText}`,
       date: todayStr()
     })
-    // 记录入账截止日，避免下次重复计算同一段收益
-    await updateAccount({
-      ...item.account,
-      interest_settled_date: lastDate
-    })
+    // 记录入账截止日，避免下次重复计算同一段收益。
+    // 只写这一列：item.account 是页面加载时的快照，整行写回可能把刚改过的开关等字段滚回旧值
+    await patchAccount(item.account.id, { interest_settled_date: lastDate })
     showToast(`已记入 ${amount.toFixed(2)} 元收益`)
     await loadData()
   } catch (e) {
@@ -295,8 +293,9 @@ onMounted(loadData)
   margin: 12px 16px;
   background: var(--card);
   border-radius: var(--radius-lg);
-  padding: 14px;
-  box-shadow: var(--shadow-sm);
+  border: 1px solid var(--border);
+  padding: 16px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
 }
 .card-head {
   display: flex;
@@ -360,8 +359,8 @@ onMounted(loadData)
 .metric {
   flex: 1;
   text-align: center;
-  background: var(--bg);
-  border-radius: 10px;
+  background: var(--fill);
+  border-radius: 12px;
   padding: 9px 4px;
 }
 .m-label {
@@ -442,7 +441,7 @@ onMounted(loadData)
   padding: 5px 0;
   font-size: 11px;
   color: var(--text-secondary);
-  border-bottom: 1px solid #F5F6FA;
+  border-bottom: 1px solid var(--divider);
 }
 .d-date {
   width: 42px;

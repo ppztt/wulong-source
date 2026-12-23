@@ -14,21 +14,23 @@
       <div class="text">还没有周期规则，点击右下角 + 添加</div>
     </div>
 
-    <div v-for="rule in rules" :key="rule.id" class="list-item" @click="openEdit(rule)">
-      <div class="icon" :style="{ background: iconBg(rule) }">{{ typeIcon(rule.type) }}</div>
-      <div class="info">
-        <div class="title">
-          {{ rule.name }}
-          <span class="freq-tag">{{ freqLabel(rule.frequency) }}</span>
-          <span v-if="!rule.enabled" class="off-tag">已停用</span>
+    <div v-if="rules.length" class="rule-card">
+      <div v-for="rule in rules" :key="rule.id" class="list-item" @click="openEdit(rule)">
+        <div class="icon" :style="{ background: iconBg(rule) }">{{ typeIcon(rule.type) }}</div>
+        <div class="info">
+          <div class="title">
+            {{ rule.name }}
+            <span class="freq-tag">{{ freqLabel(rule.frequency) }}</span>
+            <span v-if="!rule.enabled" class="off-tag">已停用</span>
+          </div>
+          <div class="subtitle">
+            {{ accountText(rule) }}
+            · 上次生成 {{ rule.last_generated || '未生成' }}
+          </div>
         </div>
-        <div class="subtitle">
-          {{ accountText(rule) }}
-          · 上次生成 {{ rule.last_generated || '未生成' }}
+        <div class="amount" :class="rule.type">
+          {{ rule.type === 'expense' ? '-' : (rule.type === 'income' ? '+' : '') }}¥{{ fmt(rule.amount) }}
         </div>
-      </div>
-      <div class="amount" :class="rule.type">
-        {{ rule.type === 'expense' ? '-' : (rule.type === 'income' ? '+' : '') }}¥{{ fmt(rule.amount) }}
       </div>
     </div>
 
@@ -88,7 +90,7 @@
                 class="chip"
                 :class="{ 'chip-active': form.account_id === acc.id }"
                 @click="form.account_id = acc.id"
-              >{{ acc.icon }} {{ acc.name }}</span>
+              ><AppIcon :icon="acc.icon" /> {{ acc.name }}</span>
             </div>
           </div>
 
@@ -101,7 +103,7 @@
                 class="chip"
                 :class="{ 'chip-active': form.to_account_id === acc.id }"
                 @click="form.to_account_id = acc.id"
-              >{{ acc.icon }} {{ acc.name }}</span>
+              ><AppIcon :icon="acc.icon" /> {{ acc.name }}</span>
             </div>
           </div>
 
@@ -177,6 +179,7 @@ import {
   getRecurringRules, saveRecurringRule, deleteRecurringRule,
   getCategories, getAccounts, FREQ
 } from '../db'
+import AppIcon from '../components/AppIcon.vue'
 
 const rules = ref([])
 const categories = ref([])
@@ -358,6 +361,7 @@ onMounted(loadData)
 .recurring-page {
   min-height: 100%;
   position: relative;
+  padding-bottom: 96px;
 }
 .page-header {
   display: flex;
@@ -378,9 +382,16 @@ onMounted(loadData)
 .page-tip {
   font-size: 12px;
   color: var(--text-secondary);
-  padding: 10px 16px;
-  background: var(--card);
+  padding: 2px 20px 10px;
   line-height: 1.5;
+}
+.rule-card {
+  margin: 0 16px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.03);
 }
 
 .freq-tag {
@@ -403,76 +414,7 @@ onMounted(loadData)
   vertical-align: middle;
 }
 
-.chip-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.chip {
-  padding: 6px 12px;
-  border-radius: 16px;
-  background: var(--bg);
-  font-size: 13px;
-  border: 2px solid transparent;
-  cursor: pointer;
-  transition: all 0.2s;
-}
-.chip-active {
-  border-color: var(--primary);
-  background: var(--primary-light);
-  color: var(--primary);
-}
-
-.segmented {
-  display: flex;
-  background: var(--bg);
-  border-radius: 10px;
-  padding: 3px;
-}
-.segmented .seg {
-  flex: 1;
-  text-align: center;
-  padding: 9px 2px;
-  border-radius: 8px;
-  font-size: 13px;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: all 0.2s;
-}
-.segmented .seg.active {
-  background: var(--primary);
-  color: #fff;
-}
-
-.switch-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  cursor: pointer;
-}
-.switch-info { flex: 1; }
-.switch-title { font-size: 14px; font-weight: 500; }
-.switch-desc { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
-.switch {
-  width: 46px;
-  height: 26px;
-  border-radius: 13px;
-  background: #d8dde3;
-  padding: 3px;
-  transition: background 0.2s;
-  flex-shrink: 0;
-}
-.switch span {
-  display: block;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: #fff;
-  transition: transform 0.2s;
-}
-.switch.on { background: var(--primary); }
-.switch.on span { transform: translateX(20px); }
+/* 胶囊 / 分段 / 开关基础样式见全局 style.css */
 
 /* 弹窗中部独立滚动，按钮常驻底部 */
 .modal-content {
