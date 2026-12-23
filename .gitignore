@@ -1,6 +1,9 @@
 node_modules
 dist
 dist-ssr
+# 打包产物：本地留着安装用，不进仓库
+*.apk
+*.aab
 
 # 本地配置与环境变量
 .env
