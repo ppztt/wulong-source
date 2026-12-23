@@ -37,6 +37,36 @@
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
 
+            <!-- JSON 备份：微信里很多 .json 只报 application/octet-stream 或 application/json，
+                 两者都声明，用户才能从微信直接把备份丢给本应用 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/json" />
+                <data android:mimeType="text/json" />
+                <data android:mimeType="application/x-json" />
+            </intent-filter>
+
+            <!-- 只按扩展名兜底：部分 provider 给的 MIME 是 octet-stream 甚至空，
+                 没有这条的话微信里点 .json 根本看不到「乌龙记账」 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" android:pathPattern=".*\.json" />
+                <data android:scheme="file" android:pathPattern=".*\.json" />
+            </intent-filter>
+
+            <!-- 系统截屏预览里点「分享」→ 乌龙记账：图片直接送进小乌识别 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+
         </activity>
 
         <provider
@@ -48,9 +78,38 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths"></meta-data>
         </provider>
+
+        <!-- 屏幕记账：借无障碍服务的截屏能力，不读取任何窗口内容 -->
+        <service
+            android:name=".CaptureAccessibilityService"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- 下拉通知栏里的「屏幕记账」磁贴 -->
+        <service
+            android:name=".ScreenTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_capture"
+            android:label="@string/tile_capture_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
     </application>
 
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 系统截屏自动识别：监听相册新增截图（Android 13+ 读媒体图片，12 及以下读外部存储） -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
 </manifest>

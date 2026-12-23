@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 屏幕记账的无障碍配置：
+     canRetrieveWindowContent=false —— 只借截屏这一项能力，不读别的 App 的界面内容
+     canTakeScreenshot=true —— Android 11+ 的无障碍截屏，无需每次弹系统授权框 -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canRetrieveWindowContent="false"
+    android:canTakeScreenshot="true"
+    android:description="@string/capture_service_desc"
+    android:notificationTimeout="100"
+    android:settingsActivity="com.bookkeeping.app.MainActivity"
+    tools:targetApi="30" />

@@ -4,4 +4,12 @@
     <string name="title_activity_main">乌龙记账</string>
     <string name="package_name">com.bookkeeping.app</string>
     <string name="custom_url_scheme">com.bookkeeping.app</string>
+
+    <!-- 屏幕快捷记账 -->
+    <string name="capture_service_desc">在通知栏点「屏幕记账」磁贴时，截取当前屏幕并交给小乌识别成账单。只使用截屏能力，不读取、不记录页面上的任何内容。</string>
+    <string name="tile_capture_label">屏幕记账</string>
+    <string name="tile_capture_label_setup">屏幕记账·待开启</string>
+    <string name="tile_capture_subtitle_setup">点一下去开启无障碍</string>
+    <string name="tile_capture_need_setup">先在设置里开启「乌龙记账」无障碍服务</string>
+    <string name="tile_capture_connecting">服务正在重连，稍等几秒再点一次</string>
 </resources>
