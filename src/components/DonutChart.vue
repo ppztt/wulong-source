@@ -2,7 +2,7 @@
   <div class="donut" :style="{ width: size + 'px', height: size + 'px' }">
     <svg viewBox="0 0 40 40" :width="size" :height="size">
       <!-- 底环 -->
-      <circle cx="20" cy="20" r="15.9155" fill="none" stroke="#EEF1F5" stroke-width="6" />
+      <circle cx="20" cy="20" r="15.9155" fill="none" stroke="var(--divider)" stroke-width="6" />
       <circle
         v-for="(seg, i) in segments"
         :key="seg.name + i"
@@ -16,6 +16,8 @@
         :stroke-dashoffset="-seg.offset"
         transform="rotate(-90 20 20)"
         stroke-linecap="butt"
+        class="donut-seg"
+        @click="$emit('select', seg.item)"
       />
     </svg>
     <div class="donut-center">
@@ -37,9 +39,12 @@ const props = defineProps({
   centerLabel: { type: String, default: '合计' }
 })
 
+// 点扇区把原始行（含 id）抛给父级，供报表下钻到对应分类明细
+defineEmits(['select'])
+
 const PALETTE = [
-  '#4A90D9', '#27AE60', '#F5A623', '#E74C3C', '#9B59B6',
-  '#16A085', '#E67E22', '#34495E', '#1ABC9C', '#D35400'
+  '#2F6BFF', '#10B981', '#F59E0B', '#EF6A6A', '#8B5CF6',
+  '#06B6D4', '#F97316', '#64748B', '#14B8A6', '#EC4899'
 ]
 
 // 只取前 8 项，其余合并为「其他」，避免环形图碎片过多
@@ -68,7 +73,8 @@ const segments = computed(() => {
       name: d.name,
       pct,
       offset,
-      color: PALETTE[(i + props.colorStart) % PALETTE.length]
+      color: PALETTE[(i + props.colorStart) % PALETTE.length],
+      item: d
     }
     offset += pct
     return seg
@@ -85,6 +91,12 @@ const centerValue = computed(() => (Number(total.value) || 0).toFixed(2))
 }
 .donut svg {
   display: block;
+}
+.donut-seg {
+  cursor: pointer;
+}
+.donut-seg:active {
+  opacity: 0.7;
 }
 .donut-center {
   position: absolute;

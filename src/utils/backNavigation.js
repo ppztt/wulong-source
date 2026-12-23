@@ -19,8 +19,11 @@ import { App as NativeApp } from '@capacitor/app'
 const SUB_PAGE_PREFIXES = [
   '/add', '/edit', '/search', '/tags', '/installments',
   '/recurring', '/interest', '/guide', '/import', '/assistant',
-  '/categories', '/markets'
+  '/categories', '/markets', '/net-worth'
 ]
+// 账户明细是 /accounts/:id：它挂在 Tab 根页路径下，不能当成前缀匹配，
+// 否则账户列表页也会变成「二级页」，按返回就不再退出了
+const ACCOUNT_DETAIL_RE = /^\/accounts\/[^/]+$/
 
 // 手势判定：横向位移阈值与主方向占比
 // 只认「从屏幕左右边缘起手」的滑动：页面中间随便划一下不该把页面滑走。
@@ -35,6 +38,7 @@ const FOLLOW_RATIO = 0.28
 const MAX_OFFSET = 56
 
 export function isSubPage(path) {
+  if (ACCOUNT_DETAIL_RE.test(path)) return true
   return SUB_PAGE_PREFIXES.some(p => path === p || path.startsWith(p + '/'))
 }
 
@@ -64,6 +68,10 @@ let lastNativeBackAt = 0
 
 // 冷启动直达二级页时没有可回退的历史，按语义给一个上级页
 function fallbackOf(path) {
+  // 账户明细是从账户页点进来的，回账户页比回首页更符合来路
+  if (ACCOUNT_DETAIL_RE.test(path)) return '/accounts'
+  // 净资产详情是从报表页点进来的
+  if (path.startsWith('/net-worth')) return '/statistics'
   // 这些页都是从设置里进去的，回落设置比回首页更符合来路
   if (path.startsWith('/import') ||
     path.startsWith('/categories') ||

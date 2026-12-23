@@ -61,6 +61,18 @@ export function budgetCategoryIds(budget) {
   return [...new Set(raw.map(Number).filter(n => Number.isFinite(n) && n > 0))]
 }
 
+// 预算不统计的流水：自动生成的盈亏/收益账单，以及「账目调整」（余额校准）账单
+// 后者只是把账面数字改对、不是真实消费，计入会把生活费额度莫名顶掉；
+// 报表与收支统计仍保留它们，方便看到校准痕迹
+// 分类名匹配兼容存量账单；备注兼容分类被改名后的账单
+export function isBudgetExcludedTransaction(t) {
+  if (!t) return true
+  if (t.auto_source) return true
+  if (String(t.category_name || '').trim() === '账目调整') return true
+  if (String(t.note || '').trim() === '余额校准') return true
+  return false
+}
+
 // 预算进度：已用、可用（含结转）、剩余、使用百分比
 export function budgetProgress(budget, transactions, today = todayStr()) {
   const current = periodRange(today, budget.period)
@@ -68,8 +80,11 @@ export function budgetProgress(budget, transactions, today = todayStr()) {
   // 一个分类预算可以覆盖多个分类，命中任意一个都算进额度
   const categoryIds = new Set(isCategory ? budgetCategoryIds(budget) : [])
   // 先按范围与分类筛出候选交易，避免每个周期都全量遍历
+  // 自动生成的盈亏账单与账目调整都不是消费行为，过滤放在这里统一做，
+  // 调用方不必各自再滤一遍，新增加预算入口也不会漏
   const pool = transactions.filter(t =>
-    t.type === 'expense' && (!isCategory || categoryIds.has(Number(t.category_id)))
+    t.type === 'expense' && !isBudgetExcludedTransaction(t) &&
+    (!isCategory || categoryIds.has(Number(t.category_id)))
   )
   const spentIn = (range) => pool.reduce((sum, t) => {
     const d = dateOf(t)
@@ -96,8 +111,12 @@ export function budgetProgress(budget, transactions, today = todayStr()) {
   const percent = available > 0
     ? Math.round((used / available) * 1000) / 10
     : (used > 0 ? 100 : 0)
+  // 本周期剩余天数（含今天）与日均可用额度：帮用户判断“后面每天还能花多少”
+  const daysTotal = dayCount(current)
+  const daysLeft = Math.max(1, dayCount({ start: today, end: current.end }))
+  const dailyAvailable = remaining > 0 ? Math.round((remaining / daysLeft) * 100) / 100 : 0
 
-  return { range: current, used, available, remaining, percent, carry, carriedPeriods }
+  return { range: current, used, available, remaining, percent, carry, carriedPeriods, daysTotal, daysLeft, dailyAvailable }
 }
 
 export function budgetStatus(percent) {
@@ -367,8 +386,10 @@ export function accrueInterest({ account, transactions, history, startDate, endD
     const amount = Number(t.amount) || 0
     let delta = 0
     if (t.type === 'income' && Number(t.account_id) === accId) delta += amount
-    else if (t.type === 'expense' && Number(t.account_id) === accId) delta -= amount
-    else if (t.type === 'transfer') {
+    else if (t.type === 'expense' && Number(t.account_id) === accId) {
+      // 已报销的支出会回补原账户，与 getAccounts 余额口径一致，不扣当日余额
+      if (t.reimburse_status !== 'done') delta -= amount
+    } else if (t.type === 'transfer') {
       if (Number(t.account_id) === accId) delta -= amount
       if (Number(t.to_account_id) === accId) delta += amount
     }

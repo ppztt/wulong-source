@@ -9,11 +9,17 @@ import { recurringSkill } from './recurring'
 import { categorySkill } from './category'
 import { tagSkill } from './tag'
 import { accountSkill } from './account'
+import { transactionSkill } from './transaction'
+import { accountTypeSkill } from './accountType'
+import { marketSkill } from './market'
 import { chatComplete } from '../api/ai'
-import { extractJsonItems } from '../utils/aiAssistant'
+import { extractJson, extractJsonItems } from '../utils/aiAssistant'
 import { validateDraft, parseSkillIds } from './drafts'
 
-export const SKILLS = [budgetSkill, recurringSkill, categorySkill, tagSkill, accountSkill]
+export const SKILLS = [
+  budgetSkill, recurringSkill, categorySkill, tagSkill, accountSkill,
+  transactionSkill, accountTypeSkill, marketSkill
+]
 
 export function getSkill(id) {
   return SKILLS.find(s => s.id === id) || null
@@ -63,7 +69,12 @@ function dedupeDrafts(drafts) {
   const seen = new Set()
   const out = []
   for (const d of drafts) {
-    const key = [d.kind, d.mode, d.name, d.amount, d.category_id, d.account_id, d.to_account_id].join('|')
+    const key = [
+      d.kind, d.mode, d.existingId, d.category_id, d.tag_id, d.rule_id,
+      d.transaction_id, d.type_id, d.code, (d.target_ids || []).join(','),
+      d.name, d.amount, d.account_id, d.to_account_id,
+      d.counter_account_id, d.interest_amount
+    ].join('|')
     if (seen.has(key)) continue
     seen.add(key)
     out.push(d)
@@ -99,6 +110,13 @@ export async function runSkill(skillId, userText, { apiKey, model, baseUrl }) {
 
   const items = extractJsonItems(res.content)
   if (!items.length) {
+    // 模型判定「这个请求不该落成操作」时会返回空 items + 一句 reply，
+    // 比如让它新建自定义账户类型：它没有这个能力，只能指路去账户页。
+    // 这种话直接交给用户，比报「没解析出来」有用得多
+    const plain = extractJson(res.content)
+    const reply = typeof plain?.reply === 'string' ? plain.reply.trim() : ''
+    if (reply) throw new Error(reply)
+
     // 把模型原话带一小段出来：否则用户只知道「没听懂」，
     // 而真正的原因可能是被 max_tokens 截断或返回了非 JSON
     const snippet = String(res.content || '').trim().replace(/\s+/g, ' ').slice(0, 60)
@@ -115,8 +133,8 @@ export async function runSkill(skillId, userText, { apiKey, model, baseUrl }) {
         if (items.length === 1) return true
         const raw = items[i] || {}
         const hasAmount = Number(raw.amount) > 0
-        // 账户操作可能只给一个账户名（"把微信删了"），没金额也没 name
-        const hasName = String(raw.name || raw.account || '').trim()
+        // 删除/修改类操作可能不给金额，只给账户名、规则名或目标 id
+        const hasName = String(raw.name || raw.account || raw.rule || raw.category || raw.tag || raw.code || raw.accountType || '').trim() || raw.target || raw.id
         return hasAmount || hasName
       })
   )

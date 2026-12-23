@@ -3,14 +3,15 @@
 
 import {
   todayStr, dateOf, periodRange, shiftPeriod, prevMonthSameDay,
-  rangeTotals, groupByDimension, compareTotals
+  rangeTotals, groupByDimension, compareTotals, presetRanges
 } from './finance'
-import { describeAccountValue, describePortfolio } from './accountValuation'
+import { describeAccountValue, describePortfolio, buildNetWorthSeries, summarizeAccounts } from './accountValuation'
 
 // 首页/对话页展示的快捷问句
 export const QUICK_PROMPTS = [
   { label: '记一笔', text: '昨天中午吃面 28，现金付的' },
   { label: '本月花哪了', text: '这个月钱都花在哪了' },
+  { label: '看明细', text: '这个月餐饮都买了什么' },
   { label: '我手上有多少钱', text: '我总共有多少钱，包括投资账户' },
   { label: '改余额', text: '把余额宝余额改成 8000' },
   { label: '问知识', text: '信用卡账单日和还款日有什么区别' }
@@ -51,7 +52,9 @@ export function buildSystemPrompt({ accounts = [], categories = [], tags = [], s
   const expenseCats = categories.filter(c => c.type === 'expense').map(c => c.name)
   const incomeCats = categories.filter(c => c.type === 'income').map(c => c.name)
   const accountNames = accounts.map(a => {
-    const suffix = a.type === 'credit' ? '（信用）' : a.type === 'debt' ? '（欠款）' : a.type === 'investment' ? '（投资）' : ''
+    // 用户自定义了账户类型时优先用它，否则小乌会把「公积金」当成普通账户说话
+    const suffix = a.type_name ? `（${a.type_name}）`
+      : (a.type === 'credit' ? '（信用）' : a.type === 'borrow' || a.type === 'debt' ? '（借入）' : a.type === 'lend' ? '（借出）' : a.type === 'investment' ? '（投资）' : '')
     return `${a.name}${suffix}`
   })
 
@@ -75,7 +78,9 @@ export function buildSystemPrompt({ accounts = [], categories = [], tags = [], s
     '     "toAccount": "转入账户名称，仅 transfer 需要，其余留空",',
     '     "date": "YYYY-MM-DD",',
     '     "merchant": "商家名称，没提到就空字符串",',
-    '     "note": "简短备注"',
+    '     "note": "简短备注",',
+    '     "tags": ["标签名"],',
+    '     "periods": 1',
     '   }',
     '   要求：',
     '   - category 必须是【分类清单】里完全一致的名字；给不出就填 ""，不要瞎猜',
@@ -83,10 +88,21 @@ export function buildSystemPrompt({ accounts = [], categories = [], tags = [], s
     '   - 用户没说日期就用今天；说"昨天""上周五"要按用户消息开头【时间基准】给出的日期算准',
     '   - 一句话里包含多笔就输出多个元素，比如"午饭30打车20"',
     '   - transfer 指账户之间挪钱（如"从银行卡转500到余额宝"），不是收支',
+    // 基金 / 黄金账户也能出现在转账两头：份额由程序按金额 ÷ 单价算，
+    // 模型自己去乘除只会算错，而且确认卡上也看不到它的结果
+    '   - 转账一头是投资账户（基金/黄金）也照常填 transfer：amount 只填钱数，',
+    '     不要自己折算份额，系统会按「金额 ÷ 当前单价」同步持仓',
     '   - 只是给账户报了个余额（"余额宝现在 8000"）不是记账，不要走这里',
+    '   - tags 是标签名数组，仅当用户明确提到已有标签名时填（必须来自【标签清单】）；没有就填 []',
+    '   - periods 是分期期数：仅用户明确说"分3期/分 12 个月"才填 ≥2（只支持支出），否则填 1',
     '',
     '2) "analysis"：用户在问**自己账本里的数字**——花了多少、哪类花得多、和上月比、要省钱建议。',
     '   records 填 []，reply 写一句简短承接语，比如"我看一下"。',
+    '   只看汇总和趋势；要看具体到哪几笔账单（明细）归 detail。',
+    '   如果问的是**净资产趋势 / 走势 / 变化**（如"我的净资产最近走势怎么样""今年攒了多少""按年看净资产变化"），',
+    '   仍用 analysis，并额外输出 trend 对象：',
+    '   {"trend":{"granularity":"day|month|year"}}',
+    '   - 没说粒度或说"最近/最近一个月"填 "month"；说"最近几天 / 按日 / 每天"填 "day"；说"按年 / 这些年 / 每年"填 "year"',
     '',
     '3) "qa"：其余一切跟记账、钱、这个 App 沾边的问题，都走这里。',
     '   包括概念解释（"免息期怎么算"）、方法建议（"预算该怎么定"）、',
@@ -97,11 +113,21 @@ export function buildSystemPrompt({ accounts = [], categories = [], tags = [], s
     '',
     '4) "chat"：只有明确与记账和钱无关的寒暄、情绪、闲聊才填这里（"在吗""好累"）。',
     '   records 填 []，reply 直接回答，不超过 30 字。',
+    '',
+    '5) "detail"：用户想看**具体账单明细**——某类 / 某个账户 / 某个标签下，到底哪几笔钱花出去了。',
+    '   例如"这个月餐饮都买了什么""看看交通的账单明细""招行卡最近有哪些消费""未分类的账单有哪些"。',
+    '   records 填 []，reply 写一句简短承接语（如"我翻一下明细"），并且必须输出 detail 对象：',
+    '   {"detail":{"category":"分类名","account":"账户名","tag":"标签名","type":"expense|income|transfer","range":"thisMonth|lastMonth|thisYear|last30|all","startDate":"","endDate":""}}',
+    '   - category / account / tag：必须是下方清单里完全一致的名字，用户没提到的留空字符串；说"未分类"就填"未分类"',
+    '   - type：明确说收入 / 支出 / 转账才填，其余留空字符串',
+    '   - range：没说时间就填 "thisMonth"；说上月填 "lastMonth"、今年填 "thisYear"、近30天填 "last30"、不限时间填 "all"',
+    '   - 用户给了具体起止日期时 range 留空并填 startDate / endDate（YYYY-MM-DD），只给一侧就另一侧留空',
     // 配置类操作按需分派：清单由调用方传入，命中后再单独加载对应 skill
     ...(skillHints ? [
       '',
-      '5) 配置与账户操作：用户想设置 App 里的东西（预算、周期记账、分类、标签），',
-      '   或者要新建账户、改账户资料、改账户余额、删除账户——而不是记一笔账。',
+      '6) 配置与账户操作：用户想设置 App 里的东西（预算、周期记账、分类、标签、自定义账户类型），',
+      '   修改/删除已有账单、改报销状态、删除分期，添加/移除基金自选，或者要新建账户、改账户资料、改账户余额、',
+      '   置顶/置底、删除账户、结算余额宝收益——而不是记一笔账。',
       '   这类你不需要解析字段，把 intent 填成下面列出的值，records 留空，reply 写一句承接语即可。',
       '',
       '可用的配置操作：',
@@ -117,13 +143,17 @@ export function buildSystemPrompt({ accounts = [], categories = [], tags = [], s
       '   - 每个 skill 只会看到自己那一段，所以片段必须**互不重叠**，一句话不能同时放进两个片段',
       '   - 片段要包含该操作需要的全部信息：金额、名称、账户、时间都留在它所属的那一段里',
       '   - 按时重复的收支（房租、工资、停车费）归 skill:recurring；提到"预算/额度/上限"的那句归 skill:budget',
-      '   - 提到"新建账户 / 余额改成 / 改名 / 删掉账户"的那句归 skill:account',
+      '   - 提到"新建账户 / 余额改成 / 改名 / 删掉账户 / 置顶置底 / 收益记入账本"的那句归 skill:account',
       '   - 只命中一个 skill 时，segments 可以省略或只给那一个 key',
       '   - 不要为了补全信息而把别的话抄进某一段',
+      '   - 提到"改/删某笔已有账单、改报销状态、删分期记录"的那句归 skill:transaction；描述一笔新发生的消费/收入仍归 record',
+      '   - 提到"新建/改名/删除分类、标签、自定义账户类型"的那句归对应的 category / tag / accountType skill',
+      '   - 提到"加/删基金自选"归 skill:market',
       '',
       '   只要涉及配置，一律走这里，不要当成 record 或 chat 处理。',
       '   哪怕配置请求里带了金额（"每月房租1500"）也不要走 record —— 那是在描述规则，不是记一笔已发生的账。',
-      '   "把某账户余额改成 8000"同理：那是校准余额，不是在记 8000 的收入。'
+      '   "把某账户余额改成 8000"同理：那是校准余额，不是在记 8000 的收入。',
+      '   "删掉昨天午饭那笔 30 块"同理：那是修改已有账单，不是新记一笔。'
     ] : []),
     '',
     '=== 记账常识（用这些规则提高识别率） ===',
@@ -159,7 +189,8 @@ export function buildSystemPrompt({ accounts = [], categories = [], tags = [], s
     '- "还信用卡 2000" 是 transfer（钱从卡里还到信用卡），不是支出',
     '- "从微信提现到银行卡" 是 transfer，两边都是自己的账户',
     '- 工资、红包、报销到账、退款退货 → 都是 income',
-    '- "垫付/借给同事" 仍然是 expense（钱确实出去了）',
+    '- "垫付/借给同事" 仍然算钱出去了：如果【账户清单】里有借出账户，记 transfer（从付款账户转到借出账户）；没有借出账户时按 expense',
+    '- "向别人借钱/还款" 如果【账户清单】里有借入账户，记 transfer（借到钱：借入 → 收款账户；还款：付款账户 → 借入）；没有时按普通收支处理',
     '- "分期付款买了 6000 的手机" 是一笔记 6000 的支出，不要拆成多笔',
     '- 拿不准的字段一律留空，让用户自己补，不要编一个看起来合理的值',
     '',
@@ -190,21 +221,45 @@ export function buildTimeContext(dateStr = todayStr()) {
 }
 
 /**
- * 图片记账时附在 user 消息里的指引
+ * 发图时附在 user 消息里的指引
+ *
+ * 一张图可能是账单，也可能是基金/黄金的持仓详情：前者落记账流水，
+ * 后者是一份账户档案（份额 + 成本价）。两种语义共用同一次调用，靠模型先判类型，
+ * 否则持仓截图会被硬编成「一笔金额等于市值、分类乱猜」的消费。
  *
  * 放 user 而不是 system 的原因：system 必须逐字节稳定才能命中缓存，
  * 把这段塞进 system 会让所有文本记账也背上它，还让两种场景的提示词分叉。
  * 放 user 侧则完全不影响缓存前缀。
  */
 export const IMAGE_RECORD_HINT = [
-  '【用户发来了一张图片，通常是账单截图、支付记录或消费小票】',
-  '请把图中能看到的每一笔消费都提取出来，每笔生成一个 record。要求：',
+  '【用户发来了图片：可能只有一张，也可能是同一批的多张；每张可能是账单截图、支付记录、消费小票，',
+  '   也可能是基金/黄金的持仓详情或持仓列表】',
+  '先逐张判断类型，再把结果合并成一次输出。records 和 holdings 可以同时出现：',
+  '{"intent":"record","records":[...],"holdings":[...],"reply":"一句话"}',
+  '- 只有流水：intent 填 "record"；只有持仓：intent 填 "skill:account"；两者都有：intent 填 ["record","skill:account"]',
+  '',
+  'A. 账单 / 支付记录 / 消费小票 → 把图中能看到的每一笔消费都提取出来，每笔生成一个 record。要求：',
   '- 金额取实际支付/收入的金额；有优惠券、立减、满减的，取最终实付的那个数',
   '- 日期取图中显示的交易时间，只要到日；图中没有日期就用今天',
   '- 商家填商户名称，备注放商品名或用途',
   '- 分类按消费内容判断，必须用【分类清单】里完全一致的名字',
+  '- 一张图里的每一笔都要单独输出，不要合并成一笔总额',
+  '- 多张图之间内容重叠时，同一笔只输出一次（日期、金额、商家都相同的视为同一笔）',
   '- 图中看不清、拿不准的字段一律留空，不要编造任何图中没有的记录',
-  '- 这是账单向导而不是普通对话，intent 必须是 record，不要输出 chat 或 analysis'
+  '- 这是账单向导而不是普通对话，不要输出 chat 或 analysis',
+  '',
+  'B. 基金 / 黄金的持仓详情或持仓列表（「我的持仓」「持仓详情」「资产详情」）→ 这是一份账户档案，',
+  '   不是一笔消费，绝对不要为它生成 record。每只产品输出一个 holdings 元素：',
+  '{"holdings":[{"account":"账本里对应的账户名","name":"产品全称",',
+  ' "market":"fund","symbol":"020741","shares":2520.52,"cost_price":1.1902,"amount":3003.7}]}',
+  '- 判据：图里有「持有份额 / 持仓份额 / 克数」和「持仓成本价 / 成本单价」，且没有一串消费流水',
+  '- 持仓列表里有几只有效持仓就输出几条，一只一条；多张图重复出现同一只产品只保留信息最全的一条',
+  '- account 从【账户清单】里挑对应的投资账户；没有就留空，系统会出新建账户的卡片',
+  '- market：黄金积存、积存金、按克计价的填 "gold"，其余基金填 "fund"',
+  '- shares 取持有份额（黄金取克数），cost_price 取持仓成本价（黄金取每克成本），',
+  '  amount 取持有金额 / 持仓市值，仅作参考',
+  '- 持仓页上的今日收益、累计收益只是行情，不要记成收入或支出',
+  '- 数字去掉千分位逗号、货币符号和百分号；认不出来的字段留空字符串或 0，绝对不要编造'
 ].join('\n')
 
 /**
@@ -258,7 +313,46 @@ export function parseHoldingScan(raw) {
   // 三个业务字段全空就是没认出来，直接当失败处理，避免给表单填一堆 0
   if (!name && !shares && !amount) return null
 
-  return { name, market, symbol, shares, cost_price: costPrice, amount }
+  // account 只在对话里发图时有意义（账本里的账户名），账户页自己识别时忽略
+  const account = String(raw.account || '').trim()
+  return { name, market, symbol, shares, cost_price: costPrice, amount, account }
+}
+
+/**
+ * 从模型返回里取出全部持仓条目
+ *
+ * 多图 / 持仓列表都可能识别出多只产品，模型会输出 holdings 数组；
+ * 兼容单个 holding 对象和旧版只有 holding 的返回，统一成数组交给调用方
+ */
+export function extractHoldings(parsed) {
+  if (!parsed || typeof parsed !== 'object') return []
+  const out = []
+  const push = (value) => {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) out.push(item)
+      }
+      return
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)) out.push(value)
+  }
+  push(parsed.holdings)
+  push(parsed.holding)
+  return out
+}
+
+/**
+ * 批量校验持仓条目：任何一条不合法只丢这一条，不影响其它产品
+ * @returns {Array<{ name: string, market: 'fund'|'gold', symbol: string, shares: number, cost_price: number, amount: number, account: string }>}
+ */
+export function parseHoldingScans(rawList = []) {
+  const list = Array.isArray(rawList) ? rawList : [rawList]
+  const out = []
+  for (const raw of list) {
+    const one = parseHoldingScan(raw)
+    if (one) out.push(one)
+  }
+  return out
 }
 
 // 分析类问题的 system prompt（第二段调用，允许输出自然语言）
@@ -275,6 +369,8 @@ export function buildAnalysisPrompt({ accounts = [] }) {
     '- 如果数据显示没什么异常，就直说，不要硬找问题',
     '- 摘要里的【资产总览】【账户金额】是账户金额的唯一口径：投资账户是「份额 × 行情价」的市值，',
     '  不要用流水余额去推算，也不要自己把账户重新加总',
+    '- 如果摘要里有【净资产趋势】：回答净资产走势 / 变化时，先报清区间与起止值，再报涨跌金额与幅度，',
+    '  指出区间最高 / 最低点，并结合收支或资产构成说明可能原因；趋势数字直接引用摘要，不要自己重算',
     '',
     `用户目前有 ${accounts.length} 个账户。`
   ].join('\n')
@@ -460,8 +556,10 @@ const ACCOUNT_ALIAS_RULES = [
   { pattern: /兴业/, words: ['兴业'] },
   // 泛化描述：只在账户名正好是这个词、或同类账户唯一时才用
   { pattern: /信用卡|刷卡|透支|贷记/, type: 'credit', generic: true, words: ['信用卡', '贷记卡'] },
-  // 纯欠款：借呗、白条、私人借款、房贷车贷都属于「有余额没额度」的欠款账户
-  { pattern: /借呗|白条|借款|欠款|欠朋友|房贷|车贷|贷款/, type: 'debt', generic: true, words: ['借呗', '白条', '借款', '欠款', '贷款'] },
+  // 纯欠款 / 借入：借呗、白条、私人借款、房贷车贷都属于「有余额没额度」的借入账户
+  { pattern: /借呗|白条|借款|欠款|欠朋友|房贷|车贷|贷款/, type: 'borrow', generic: true, words: ['借呗', '白条', '借款', '欠款', '贷款'] },
+  // 借出：别人欠你的钱
+  { pattern: /借出|借给|欠我|应收/, type: 'lend', generic: true, words: ['借出', '借给'] },
   { pattern: /现金|付现|现钞/, type: 'cash', generic: true, words: ['现金'] }
 ]
 
@@ -542,7 +640,7 @@ export function inferAccountFromText(text, accounts = [], habits = null) {
  * 返回的每一项都带 resolved 标记：分类/账户没匹配上时为 null，界面让用户手动补
  * text 是用户原话，模型没给账户时用它再兜一次；habits 提供历史学到的说法映射
  */
-export function resolveRecords(records, { accounts = [], categories = [], text = '', habits = null } = {}) {
+export function resolveRecords(records, { accounts = [], categories = [], tags = [], text = '', habits = null } = {}) {
   if (!Array.isArray(records)) return []
 
   // 整句推断只做一次，多笔记录共用同一个兜底账户
@@ -564,6 +662,12 @@ export function resolveRecords(records, { accounts = [], categories = [], text =
     const date = /^\d{4}-\d{2}-\d{2}$/.test(String(item?.date || ''))
       ? String(item.date)
       : todayStr()
+    const periodsRaw = Math.round(Number(item?.periods) || 1)
+    const periods = type === 'expense' && periodsRaw >= 2 ? Math.min(120, periodsRaw) : 1
+    const tagHints = Array.isArray(item?.tags) ? item.tags.map(g => String(g || '').trim()).filter(Boolean) : []
+    const matchedTags = tagHints.map(n => matchByName(tags, n)).filter(Boolean)
+    const tagIds = [...new Set(matchedTags.map(g => Number(g.id)))]
+    const tagNames = matchedTags.map(g => g.name)
 
     return {
       type,
@@ -571,6 +675,9 @@ export function resolveRecords(records, { accounts = [], categories = [], text =
       date,
       merchant: String(item?.merchant || '').trim(),
       note: String(item?.note || '').trim(),
+      periods,
+      tag_ids: tagIds,
+      tag_names: tagNames,
       category_id: category ? Number(category.id) : null,
       category_name: category ? category.name : '',
       category_icon: category ? category.icon : '📌',
@@ -583,6 +690,326 @@ export function resolveRecords(records, { accounts = [], categories = [], text =
       valid: amount > 0 && (type !== 'transfer' || (!!toAccount && Number(toAccount.id) !== Number(account?.id)))
     }
   })
+}
+
+// ========== 重复流水识别 ==========
+
+const TYPE_TEXT = { expense: '支出', income: '收入', transfer: '转账' }
+
+// 一笔流水的指纹：类型 + 日期 + 金额 +（分类 或 转账两头）
+// 不看备注与商家：同一笔被两张图各识别一次时，备注往往一条空一条有，带上就会漏判
+function recordKey(t) {
+  const date = String(t?.date || '').slice(0, 10)
+  const amount = (Math.abs(Number(t?.amount) || 0)).toFixed(2)
+  const type = t?.type || 'expense'
+  const extra = type === 'transfer'
+    ? `${Number(t?.account_id) || 0}>${Number(t?.to_account_id) || 0}`
+    : String(Number(t?.category_id) || 0)
+  return [type, date, amount, extra].join('|')
+}
+
+/** 一笔流水的一句话描述，用在「疑似重复」的提示里 */
+export function describeRecord(t) {
+  if (!t) return ''
+  const type = TYPE_TEXT[t.type] || '支出'
+  const who = t.type === 'transfer'
+    ? `${t.account_name || '账户'} → ${t.to_account_name || '账户'}`
+    : `${t.category_name || '未分类'} · ${t.account_name || '未知账户'}`
+  return `${String(t.date || '').slice(0, 10)} ${type} ¥${money(t.amount)} ${who}`
+}
+
+/**
+ * 同一批识别里的重复：多张图内容重叠时，模型可能把同一笔输出两次
+ *
+ * 不直接删掉，而是标上 dup 并默认跳过：真的买了两杯同价咖啡时，
+ * 用户还能把后面那条改成「仍要记」，比默默吞掉一笔安全
+ * @returns {number} 被标记为重复的条数
+ */
+export function dedupeBatchRecords(records = []) {
+  const seen = new Set()
+  let marked = 0
+  for (const r of records) {
+    const key = recordKey(r)
+    if (!seen.has(key)) {
+      seen.add(key)
+      continue
+    }
+    if (r.dup) continue
+    r.dup = { source: 'batch', text: '同一批识别里出现了两遍，默认不重复记' }
+    r.skip = true
+    marked++
+  }
+  return marked
+}
+
+/**
+ * 和账本里已有的流水比对：日期、金额、分类（转账比两头账户）都对得上就当成重复
+ * 只做标记与默认跳过，写不写由用户在卡片上决定
+ * @returns {number} 被标记为重复的条数
+ */
+export function markLedgerDuplicates(records = [], existing = []) {
+  if (!records.length || !existing.length) return 0
+  const byKey = new Map()
+  for (const t of existing) {
+    const key = recordKey(t)
+    if (!key || byKey.has(key)) continue
+    byKey.set(key, t)
+  }
+  let marked = 0
+  for (const r of records) {
+    // 批内已经判过的就不再拿账本重复报一次，避免一句话叠两层提示
+    if (r.dup) continue
+    const hit = byKey.get(recordKey(r))
+    if (!hit) continue
+    r.dup = { source: 'ledger', text: `账本里已有一笔：${describeRecord(hit)}` }
+    r.skip = true
+    marked++
+  }
+  return marked
+}
+
+// ========== 账单明细查询（分类 / 账户 / 标签 + 区间） ==========
+//
+// 报表页能点分类看明细，小乌也一样：第一阶段只解析「想看哪类账单」，
+// 这里把它落到真实的 id 和日期区间上，再用和搜索页完全相同的过滤条件取流水，
+// 两边看到的账单口径才一致；回复里附的「查看全部明细」入口也复用同一套路由参数。
+
+const DETAIL_RANGES = {
+  thisMonth: '本月',
+  lastMonth: '上月',
+  thisYear: '本年',
+  last30: '近30天',
+  all: '全部时间'
+}
+const DETAIL_TYPES = ['expense', 'income', 'transfer']
+const DETAIL_ROW_LIMIT = 40
+
+function isDateStr(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))
+}
+
+function detailRangeOf(detail = {}, today = todayStr()) {
+  const startRaw = String(detail.startDate || '').trim()
+  const endRaw = String(detail.endDate || '').trim()
+  // 用户给了具体日期就按它来：只给一侧时另一侧放开
+  if (isDateStr(startRaw) || isDateStr(endRaw)) {
+    const start = isDateStr(startRaw) ? startRaw : ''
+    const end = isDateStr(endRaw) ? endRaw : ''
+    return { startDate: start, endDate: end, label: `${start || '最早'} ~ ${end || '今天'}` }
+  }
+  const key = Object.prototype.hasOwnProperty.call(DETAIL_RANGES, detail.range) ? detail.range : 'thisMonth'
+  if (key === 'all') return { startDate: '', endDate: '', label: DETAIL_RANGES.all }
+  const presets = presetRanges(today)
+  const preset = presets.find(p => p.key === key) || presets[0]
+  return { startDate: preset.range.start, endDate: preset.range.end, label: DETAIL_RANGES[key] }
+}
+
+/**
+ * 把模型给的 detail 草稿落到本地真实词表和日期区间上
+ *
+ * 没匹配上的名字单独列在 missing 里，由调用方直接告知用户，
+ * 不能静默丢掉这个条件去查全量（否则会把别的账单当成「餐饮明细」列出来）
+ */
+export function resolveDetailFilter(detail = {}, { categories = [], accounts = [], tags = [], today = todayStr() } = {}) {
+  const source = detail && typeof detail === 'object' ? detail : {}
+  const type = DETAIL_TYPES.includes(source.type) ? source.type : ''
+  const missing = []
+
+  const rawCategory = String(source.category || '').trim()
+  let category = null
+  let uncategorized = false
+  if (rawCategory === '未分类') uncategorized = true
+  else if (rawCategory) {
+    category = matchByName(categories, rawCategory)
+    if (!category) missing.push(`分类「${rawCategory}」`)
+  }
+
+  const rawAccount = String(source.account || '').trim()
+  const account = rawAccount ? matchByName(accounts, rawAccount) : null
+  if (rawAccount && !account) missing.push(`账户「${rawAccount}」`)
+
+  const rawTag = String(source.tag || '').trim()
+  const tag = rawTag ? matchByName(tags, rawTag) : null
+  if (rawTag && !tag) missing.push(`标签「${rawTag}」`)
+
+  const range = detailRangeOf(source, today)
+  const categoryId = category ? Number(category.id) : null
+  const accountId = account ? Number(account.id) : null
+  const tagId = tag ? Number(tag.id) : null
+
+  // 与搜索页 buildQuery 同一套字段名，直接交给 getTransactions
+  const dbQuery = {}
+  if (type) dbQuery.type = type
+  if (categoryId) dbQuery.categoryId = categoryId
+  if (uncategorized) dbQuery.uncategorized = true
+  if (accountId) dbQuery.accountId = accountId
+  if (tagId) dbQuery.tagId = tagId
+  if (range.startDate) dbQuery.startDate = range.startDate
+  if (range.endDate) dbQuery.endDate = range.endDate
+
+  // 与 Search.vue 的 applyRoutePreset 同一套参数名，跳过去直接就是同一批账单
+  const searchQuery = {}
+  if (type) searchQuery.type = type
+  if (uncategorized) searchQuery.categoryId = 'none'
+  else if (categoryId) searchQuery.categoryId = categoryId
+  if (accountId) searchQuery.accountId = accountId
+  if (tagId) searchQuery.tagId = tagId
+  if (range.startDate) searchQuery.startDate = range.startDate
+  if (range.endDate) searchQuery.endDate = range.endDate
+
+  const parts = [range.label]
+  if (type) parts.push(TYPE_TEXT[type])
+  if (category) parts.push(`${category.icon || ''}${category.name}`.trim())
+  else if (uncategorized) parts.push('未分类')
+  if (account) parts.push(account.name)
+  if (tag) parts.push(`标签:${tag.name}`)
+
+  return {
+    type,
+    categoryId,
+    categoryName: category ? category.name : (uncategorized ? '未分类' : ''),
+    accountId,
+    accountName: account ? account.name : '',
+    tagId,
+    tagName: tag ? tag.name : '',
+    uncategorized,
+    startDate: range.startDate,
+    endDate: range.endDate,
+    rangeLabel: range.label,
+    dbQuery,
+    searchQuery,
+    missing,
+    label: parts.join(' · ')
+  }
+}
+
+/**
+ * 把筛出来的真实账单拼成明细上下文
+ *
+ * 与 buildAnalysisContext（只给聚合摘要）不同：这里必须把具体条目交给模型，
+ * 不然它答不出「哪几笔」「买了什么」；因此只传精选出的那部分，条数封顶。
+ */
+export function buildDetailContext({ transactions = [], filter = {}, limit = DETAIL_ROW_LIMIT } = {}) {
+  const rows = [...transactions].sort((a, b) => (
+    String(b.date || '').localeCompare(String(a.date || '')) || (Number(b.id) || 0) - (Number(a.id) || 0)
+  ))
+
+  let expense = 0
+  let income = 0
+  for (const t of rows) {
+    if (t.type === 'expense') expense += Number(t.amount) || 0
+    else if (t.type === 'income') income += Number(t.amount) || 0
+  }
+
+  const lines = []
+  lines.push(`【筛选条件】${filter.label || '全部账单'}`)
+  const totals = []
+  if (expense > 0) totals.push(`支出合计 ${money(expense)} 元`)
+  if (income > 0) totals.push(`收入合计 ${money(income)} 元`)
+  lines.push(
+    `【命中】共 ${rows.length} 笔${rows.length > limit ? `（下面只列出最近 ${limit} 笔）` : ''}`
+    + (totals.length ? `，${totals.join('，')}` : '')
+  )
+  lines.push('【账单明细】（按日期从新到旧）')
+
+  for (const t of rows.slice(0, limit)) {
+    const date = String(t.date || '').slice(0, 10)
+    const type = TYPE_TEXT[t.type] || '支出'
+    const category = t.type === 'transfer' ? '转账' : (t.category_name || '未分类')
+    const account = t.type === 'transfer'
+      ? `${t.account_name || '未知账户'} → ${t.to_account_name || '未知账户'}`
+      : (t.account_name || '未知账户')
+    const extras = []
+    if (t.merchant) extras.push(`商家 ${t.merchant}`)
+    if (t.note) extras.push(`备注 ${t.note}`)
+    if (t.reimburse_status === 'pending') extras.push('待报销')
+    else if (t.reimburse_status === 'done') extras.push('已报销')
+    const tags = (t.tags || []).map(g => g.name).filter(Boolean).join('/')
+    if (tags) extras.push(`标签 ${tags}`)
+    lines.push(
+      `- ${date} ${type} ${category} ${money(t.amount)}元 ${account}`
+      + (extras.length ? `（${extras.join('，')}）` : '')
+    )
+  }
+  if (rows.length > limit) lines.push(`- ……还有 ${rows.length - limit} 笔未列出`)
+  return lines.join('\n')
+}
+
+// 明细类回答的 system prompt（第二段调用，自然语言输出）
+export function buildDetailPrompt() {
+  return [
+    '你是「乌龙记账」App 里的记账助手小乌，用户正在看某类账单的具体明细。',
+    '下面会给你一份从用户本机账本里按条件筛出来的真实流水，必须严格基于这些条目回答，一条都不要编造。',
+    '',
+    '回答要求：',
+    '- 用中文口语，先一句话报清筛选范围、命中笔数和合计金额',
+    '- 再用短横线逐条列出典型的几笔（最多 10 笔，金额大或最近的优先），每条写日期、金额、分类、账户，有商家或备注就带上',
+    '- 命中的笔数比清单里列出的多时，提醒用户点下方的「查看全部明细」看完整账单',
+    '- 清单为空就直接说没有符合条件的账单，不要猜测原因，也不要编造条目',
+    '- 金额保留两位小数并带上"元"',
+    '- 全文控制在 300 字以内，不要用 markdown 标题和表格',
+    ''
+  ].join('\n')
+}
+
+// ========== 净资产趋势分析 ==========
+//
+// 报表页的净资产趋势图支持按日 / 月 / 年三种粒度；小乌要能分析它，就得拿到同一套倒推出来的点位。
+// 这里直接复用 accountValuation 的 buildNetWorthSeries 与 summarizeAccounts，
+// 保证 AI 算出来的数字和报表里看到的曲线完全一致。
+
+export const TREND_GRANULARITY_LABEL = {
+  day: '按日 · 近 30 天',
+  month: '按月 · 近 12 个月',
+  year: '按年 · 近 5 年'
+}
+
+// 模型偶尔会传对象或布尔值：统一归一成 day / month / year，非法值回落 month
+export function resolveTrendGranularity(value) {
+  const raw = value && typeof value === 'object' ? value.granularity : value
+  return ['day', 'month', 'year'].includes(raw) ? raw : 'month'
+}
+
+/**
+ * 拼一段「净资产趋势」上下文交给模型分析
+ *
+ * 和报表页同口径：以当前净资产为锚倒推（某期期末净资产 = 当前净资产 − 之后净收支），
+ * 转账不计、未来账单不计、投资市值以当前行情为锚；最后一个点即当前净资产。
+ */
+export function buildNetWorthTrendContext({ accounts = [], transactions = [], netNow = null, today = todayStr(), granularity = 'month' } = {}) {
+  const kind = resolveTrendGranularity(granularity)
+  const meta = TREND_GRANULARITY_LABEL[kind]
+  const summary = summarizeAccounts(accounts)
+  const current = netNow === null || netNow === undefined ? summary.net : (Number(netNow) || 0)
+  const series = buildNetWorthSeries({ accounts, transactions, netNow: current, today, granularity: kind })
+  if (!series.length) return ''
+
+  const first = series[0]
+  const last = series[series.length - 1]
+  let max = first
+  let min = first
+  for (const p of series) {
+    if (p.value > max.value) max = p
+    if (p.value < min.value) min = p
+  }
+  const delta = last.value - first.value
+  const pct = first.value !== 0 ? (delta / Math.abs(first.value)) * 100 : null
+
+  const lines = []
+  lines.push(`【净资产趋势】${meta}（按期末倒推；最后一个点即当前净资产 ${money(last.value)} 元）`)
+  lines.push(series.map(p => `${p.date} ${money(p.value)}`).join('；'))
+  lines.push(
+    `区间变化：${money(first.value)} → ${money(last.value)}，`
+    + `${delta >= 0 ? '+' : '-'}${money(Math.abs(delta))} 元`
+    + (pct === null ? '' : `（${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%）`)
+  )
+  lines.push(`区间最高 ${money(max.value)}（${max.date}），最低 ${money(min.value)}（${min.date}）`)
+  lines.push(
+    `【当前资产构成】现金等 ${money(summary.cash)} 元，投资市值 ${money(summary.investValue)} 元，`
+    + `总负债 ${money(summary.liabilities)} 元，净资产 ${money(summary.net)} 元`
+  )
+  lines.push('口径：转账不计入；投资市值以当前行情为锚（本地没有历史净值）；开了每日盈亏自动记账的账户，历史浮盈浮亏随已入账的收支还原。')
+  return lines.join('\n')
 }
 
 // ========== 分析上下文 ==========

@@ -10,7 +10,7 @@
 //   3. 不阻塞：失败静默丢弃单账户错误，不影响其他账户与主流程
 
 import {
-  getAccounts, getTransactions, getCategories, createCategory, createTransaction, updateAccount
+  getAccounts, getTransactions, getCategories, createCategory, createTransaction, patchAccount
 } from '../db'
 import { fetchMoneyFundHistory, fetchFundNavHistory, isValidFundCode } from '../api/market'
 import { accrueInterest, dateOf, todayStr, nextDayStr, parseDate, toDateStr } from './finance'
@@ -69,7 +69,8 @@ async function migrateAutoEarn(accounts) {
     }
     const patched = { ...acc, auto_earn: 1 }
     try {
-      await updateAccount(patched)
+      // 只改开关列：整个快照写回会把其它并发变动（如持仓、资料）一块滚成旧值
+      await patchAccount(acc.id, { auto_earn: 1 })
       next.push(patched)
     } catch {
       // 落库失败就保持原样，并且不写标记，下次启动还能再补一次
@@ -131,10 +132,22 @@ function resolveWindowStart({ earliest, settledThrough, today }) {
   return start
 }
 
+// 落账前再看一眼开关：同步要联网等好几秒，期间用户可能刚在账户页把自动入账关掉
+// 快照里的 auto_earn 已经过期，必须按库里当前值重新确认，否则就会「关了还在自动记」
+async function stillAutoEarn(accountId) {
+  try {
+    const fresh = (await getAccounts()).find(a => Number(a.id) === Number(accountId))
+    return !!fresh && Number(fresh.auto_earn) === 1
+  } catch {
+    return false
+  }
+}
+
 async function syncInterest(acc, ctx) {
   const today = todayStr()
   const history = await fetchMoneyFundHistory(acc.interest_code, { days: LOOKBACK_DAYS })
   if (!history.length) return 0
+  if (!(await stillAutoEarn(acc.id))) return 0
 
   const windowStart = resolveWindowStart({
     earliest: await earliestAutoDate(acc.id),
@@ -172,10 +185,11 @@ async function syncInterest(acc, ctx) {
   }
 
   // 把自动入账推进到最后一笔：收益页据此算「待入账」，
-  // 关掉自动入账后也不会把已经自动记过的日子再当成待入账
+  // 关掉自动入账后也不会把已经自动记过的日子再当成待入账。
+  // 只写截止日这一列，不能整行写回：acc 是同步开始时的快照，会把开关等字段滚回旧值
   if (lastDate) {
     try {
-      await updateAccount({ ...acc, interest_settled_date: lastDate })
+      await patchAccount(acc.id, { interest_settled_date: lastDate })
     } catch {
       // 落库失败不影响已生成的账单，下次按记录日期仍能判重
     }
@@ -189,6 +203,7 @@ async function syncFundPnl(acc, ctx) {
 
   const navList = await fetchFundNavHistory(acc.symbol, { days: LOOKBACK_DAYS })
   if (navList.length < 2) return 0
+  if (!(await stillAutoEarn(acc.id))) return 0
 
   const today = todayStr()
   const windowStart = resolveWindowStart({

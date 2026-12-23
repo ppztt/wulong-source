@@ -12,6 +12,7 @@ import {
   fetchGoldQuote, fetchFundQuote, fetchMoneyFundQuote, isValidFundCode,
   peekGoldCache, peekFundCache
 } from '../api/market'
+import { todayStr } from './finance'
 
 // 行情是网络请求，AI 对话不能为了一个报价卡住十几秒：
 // 超时就退回本地上一次的缓存，再没有就按成本价估，绝不让整段回答失败
@@ -28,6 +29,10 @@ function round2(n) {
 
 function money(n) {
   return num(n).toFixed(2)
+}
+
+function isLiabilityType(type) {
+  return type === 'credit' || type === 'borrow' || type === 'debt'
 }
 
 // 份额、单价去掉无意义的尾零：5.2000 → 5.2
@@ -71,10 +76,11 @@ async function loadMoneyQuote(code) {
   return quote || null
 }
 
-// 普通 / 信用账户：balance 就是用户看到的数
+// 普通 / 信用 / 借入 / 借出账户：balance 就是用户看到的数
 function annotatePlain(acc) {
   const value = round2(acc.balance)
-  const annotated = { ...acc, display_value: value, display_label: '余额' }
+  const label = acc.type === 'lend' ? '借出未收回' : isLiabilityType(acc.type) ? '欠款' : '余额'
+  const annotated = { ...acc, display_value: value, display_label: label }
   // 信用卡的「还剩多少能刷」= 额度 - 欠款 + 溢缴，模型自己减容易算反
   if (acc.type === 'credit') {
     const limit = num(acc.credit_limit)
@@ -200,16 +206,22 @@ export async function valueAccounts(accounts = []) {
  * 否则模型只拿到一个数，解释「为什么是这个数」时又回去用流水余额瞎推
  */
 export function describeAccountValue(acc = {}) {
-  if (acc.type === 'credit' || acc.type === 'debt') {
+  if (isLiabilityType(acc.type)) {
     const value = num(acc.balance)
     const limit = num(acc.credit_limit)
     const avail = acc.available_credit
     const availText = limit > 0 && avail !== null && avail !== undefined ? `，可用额度 ${money(avail)}` : ''
-    // 欠款账户没有溢缴的概念，多还了就是多还，别说成信用卡那种「溢缴」
+    // 借入账户没有溢缴的概念，多还了就是多还，别说成信用卡那种「溢缴」
     const overLabel = acc.type === 'credit' ? '溢缴' : '多还'
     if (value < 0) return `欠款 ${money(-value)}${availText}`
     if (value > 0) return `${overLabel} ${money(value)}${availText}`
     return `无欠款${availText}`
+  }
+  if (acc.type === 'lend') {
+    const value = num(acc.balance)
+    if (value > 0) return `借出未收回 ${money(value)}`
+    if (value < 0) return `多收回 ${money(-value)}`
+    return '暂未借出'
   }
   if (acc.type !== 'investment') {
     const base = `余额 ${money(acc.display_value ?? acc.balance)}`
@@ -244,15 +256,17 @@ export function describeAccountValue(acc = {}) {
 }
 
 /**
- * 资产汇总：总资产 = 现金类 + 投资市值 + 信用溢缴，总负债 = 信用欠款，净资产 = 两者之差
+ * 资产汇总：总资产 = 现金类 + 投资市值 + 信用溢缴 + 借出未收回，
+ * 总负债 = 信用欠款 + 借入欠款，净资产 = 两者之差
  *
- * 用户问「我有多少钱」时模型自己按账户列表加总很容易把投资市值漏掉或把欠款加反，
- * 这里直接算好给它一个权威数字
+ * 用户问「我有多少钱」时模型自己按账户列表加总很容易把投资市值或借出款漏掉，
+ * 或者把欠款加反，这里直接算好给它一个权威数字
  */
 export function summarizeAccounts(accounts = []) {
   let cash = 0
   let invest = 0
   let investCost = 0
+  let lendOut = 0
   let creditDebt = 0
   let creditOverpay = 0
 
@@ -261,23 +275,27 @@ export function summarizeAccounts(accounts = []) {
     if (a.type === 'investment') {
       invest += num(a.display_value)
       investCost += num(a.cost_value)
-    } else if (a.type === 'credit' || a.type === 'debt') {
-      // 信用账户和欠款账户都是负债：负数进负债，正数（多还的钱）算资产
+    } else if (isLiabilityType(a.type)) {
+      // 信用账户和借入账户都是负债：负数进负债，正数（多还的钱）算资产
       const v = num(a.balance)
       if (v < 0) creditDebt += -v
       else creditOverpay += v
+    } else if (a.type === 'lend') {
+      // 借出账户余额为正表示尚未收回的借出款，算应收资产
+      lendOut += num(a.balance)
     } else {
       cash += num(a.display_value ?? a.balance)
     }
   }
 
-  const assets = cash + invest + creditOverpay
+  const assets = cash + invest + creditOverpay + lendOut
   const liabilities = creditDebt
   return {
     cash: round2(cash),
     investValue: round2(invest),
     investCost: round2(investCost),
     investProfit: round2(invest - investCost),
+    lend: round2(lendOut),
     creditDebt: round2(creditDebt),
     creditOverpay: round2(creditOverpay),
     assets: round2(assets),
@@ -296,7 +314,9 @@ export function describePortfolio(accounts = []) {
 
   const s = summarizeAccounts(list)
   const hasInvest = list.some(a => a && a.type === 'investment' && a.has_position)
+  const hasLend = Math.abs(s.lend) >= 0.005
   const hasCreditDebt = s.creditDebt > 0
+  const debtLabel = '（信用卡/借入账户）'
 
   if (hasInvest) {
     const profitText = s.investCost > 0
@@ -304,15 +324,198 @@ export function describePortfolio(accounts = []) {
       : ''
     return [
       `总资产 ${money(s.assets)} 元`,
-      `（现金等 ${money(s.cash + s.creditOverpay)} + 投资市值 ${money(s.investValue)}${profitText}）`,
-      hasCreditDebt ? `，总负债 ${money(s.liabilities)} 元（信用卡/欠款账户）` : '',
+      `（现金等 ${money(s.cash + s.creditOverpay)} + 投资市值 ${money(s.investValue)}${profitText}${hasLend ? ` + 借出款 ${money(s.lend)}` : ''}）`,
+      hasCreditDebt ? `，总负债 ${money(s.liabilities)} 元${debtLabel}` : '',
       `，净资产 ${money(s.net)} 元`
     ].join('')
   }
 
   return [
     `总资产 ${money(s.assets)} 元`,
-    hasCreditDebt ? `，总负债 ${money(s.liabilities)} 元（信用卡/欠款账户）` : '',
+    hasLend ? `（含借出款 ${money(s.lend)}）` : '',
+    hasCreditDebt ? `，总负债 ${money(s.liabilities)} 元${debtLabel}` : '',
     `，净资产 ${money(s.net)} 元`
   ].join('')
 }
+
+const NET_WORTH_PERIODS = { day: 30, month: 12, year: 5 }
+
+function pad2(n) {
+  return String(n).padStart(2, '0')
+}
+
+function shiftDay(dateStr, delta) {
+  const [y, m, d] = String(dateStr).split('-').map(Number)
+  const dt = new Date(y, (m || 1) - 1, (d || 1) + delta)
+  return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`
+}
+
+function lastDayOfMonth(year, month) {
+  return new Date(year, month, 0).getDate()
+}
+
+// 先把流水压成净收支：只认收入 / 支出，转账不计，未来日期账单不计
+function collectNetFlows(transactions, today) {
+  const flows = []
+  for (const t of transactions) {
+    if (!t || (t.type !== 'income' && t.type !== 'expense')) continue
+    const d = String(t.date || '').slice(0, 10)
+    if (!d || d > today) continue
+    const amount = num(t.amount)
+    // 已报销的支出钱已回补原账户，对净资产净影响为 0（与 getAccounts 余额口径一致）
+    if (t.type === 'expense' && t.reimburse_status === 'done') continue
+    flows.push({ date: d, delta: t.type === 'income' ? amount : -amount })
+  }
+  return flows
+}
+
+/**
+ * 指定日期的净资产（期末）：当前净资产 − 该日期之后发生的净收支。
+ * 传区间开始日前一天，即得该区间的「期初净资产」。
+ */
+export function netWorthAtDate({ transactions = [], netNow = 0, today = todayStr(), date = today } = {}) {
+  const current = round2(num(netNow))
+  const target = String(date || today).slice(0, 10)
+  let netAfter = 0
+  for (const f of collectNetFlows(transactions, today)) {
+    if (f.date > target) netAfter += f.delta
+  }
+  return round2(current - netAfter)
+}
+
+// 指定区间（startDate ~ endDate）内按日 / 月 / 年生成点位；超过 today 的部分截断
+function buildRangeSpecs(kind, startDate, endDate, today) {
+  const specs = []
+  const end = endDate > today ? today : endDate
+  if (startDate > end) return specs
+  const [sy, sm, sd] = startDate.split('-').map(Number)
+  const [ey, em, ed] = end.split('-').map(Number)
+  const [ty, tm] = today.split('-').map(Number)
+
+  if (kind === 'day') {
+    let cur = new Date(sy, (sm || 1) - 1, sd || 1)
+    const last = new Date(ey, (em || 1) - 1, ed || 1)
+    while (cur <= last) {
+      const y = cur.getFullYear()
+      const m = cur.getMonth() + 1
+      const d = cur.getDate()
+      const date = `${y}-${pad2(m)}-${pad2(d)}`
+      specs.push({ key: date, label: `${m}/${d}`, date })
+      cur = new Date(y, m - 1, d + 1)
+    }
+    return specs
+  }
+
+  if (kind === 'month') {
+    let y = sy
+    let m = sm || 1
+    while (y < ey || (y === ey && m <= (em || 1))) {
+      const pointDate = (y === ty && m === tm)
+        ? today
+        : `${y}-${pad2(m)}-${pad2(lastDayOfMonth(y, m))}`
+      specs.push({ key: `${y}-${pad2(m)}`, label: `${m}月`, date: pointDate })
+      m += 1
+      if (m > 12) {
+        m = 1
+        y += 1
+      }
+    }
+    return specs
+  }
+
+  for (let y = sy; y <= ey; y++) {
+    const pointDate = y === ty ? today : `${y}-12-31`
+    specs.push({ key: String(y), label: `${y}年`, date: pointDate })
+  }
+  return specs
+}
+
+/**
+ * 净资产趋势：以当前净资产为锚，按日 / 月 / 年倒推
+ *
+ * 净资产(期末) = 当前净资产 − 期末之后发生的净收支（收入 − 支出）
+ *
+ * 为什么这样算：
+ * - 转账只是账户间挪钱（含投资账户份额联动），对总净资产净影响≈0，不计入；
+ * - 投资市值每天在变，本地没有历史净值，只能以「今天按行情算出的市值」为锚；
+ *   开了每日盈亏自动入账的账户，历史浮盈浮亏已作为收支记录在案，倒推时会自然还原；
+ * - 最后一个点必然等于当前净资产（与账户页概览里的「净资产」一致），
+ *   中间点反映账本里真实记下的收支变化；
+ * - 未来日期的分期 / 周期账单不计入（与当前余额只算到今天一致）。
+ *
+ * 不传 startDate / endDate 时走原来的「最近 periods 期」：日=近30天逐日；月=近12个月逐月末；年=近5年逐年末。
+ * 传了区间时按区间生成点位（明细页翻看指定月份 / 年份用），超过今天的部分自动截掉。
+ *
+ * @param {'day'|'month'|'year'} granularity
+ * @returns {Array<{ key: string, label: string, date: string, value: number }>} 按时间从早到晚
+ */
+export function buildNetWorthSeries({
+  accounts = [],
+  transactions = [],
+  netNow = null,
+  today = todayStr(),
+  granularity = 'month',
+  periods = null,
+  startDate = null,
+  endDate = null
+} = {}) {
+  const current = netNow === null || netNow === undefined
+    ? round2(accounts.reduce((sum, a) => {
+      if (!a) return sum
+      if (a.type === 'investment') {
+        return sum + (a.display_value !== undefined ? num(a.display_value) : num(a.shares) * num(a.cost_price))
+      }
+      return sum + num(a.balance)
+    }, 0))
+    : round2(netNow)
+
+  const flows = collectNetFlows(transactions, today)
+  const kind = ['day', 'month', 'year'].includes(granularity) ? granularity : 'month'
+
+  let specs = []
+  if (startDate && endDate) {
+    specs = buildRangeSpecs(kind, String(startDate).slice(0, 10), String(endDate).slice(0, 10), today)
+  } else {
+    const count = Math.max(1, Number(periods) || NET_WORTH_PERIODS[kind])
+    const [ty, tm] = String(today).split('-').map(Number)
+    for (let i = count - 1; i >= 0; i--) {
+      let key
+      let label
+      let pointDate
+      if (kind === 'day') {
+        pointDate = shiftDay(today, -i)
+        const [, m, d] = pointDate.split('-').map(Number)
+        key = pointDate
+        label = `${m}/${d}`
+      } else if (kind === 'year') {
+        const y = (ty || 0) - i
+        pointDate = i === 0 ? today : `${y}-12-31`
+        key = String(y)
+        label = `${y}年`
+      } else {
+        const base = new Date(ty, (tm || 1) - 1 - i, 1)
+        const y = base.getFullYear()
+        const m = base.getMonth() + 1
+        if (i === 0) {
+          // 当月取到今天：和当前净资产的口径一致
+          pointDate = today
+        } else {
+          const lastDay = lastDayOfMonth(y, m)
+          pointDate = `${y}-${pad2(m)}-${pad2(lastDay)}`
+        }
+        key = `${y}-${pad2(m)}`
+        label = `${m}月`
+      }
+      specs.push({ key, label, date: pointDate })
+    }
+  }
+
+  return specs.map(spec => {
+    let netAfter = 0
+    for (const f of flows) {
+      if (f.date > spec.date) netAfter += f.delta
+    }
+    return { ...spec, value: round2(current - netAfter) }
+  })
+}
+

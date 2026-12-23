@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core'
+import { normalizeKind } from '../utils/accountTypes'
 
 // ========== 判断是否原生平台 ==========
 const isNative = Capacitor.isNativePlatform()
@@ -7,10 +8,11 @@ const DB_NAME = 'bookkeeping'
 // ========== 业务枚举 ==========
 // 交易类型：支出 / 收入 / 转账（转账不计入收支统计，双边改账户余额）
 export const TX = { EXPENSE: 'expense', INCOME: 'income', TRANSFER: 'transfer' }
-// 账户类型：普通 / 信用 / 欠款 / 投资
-// 欠款账户是没有额度、账单日这些概念的信用账户（借呗、房贷、欠朋友的钱），
-// 余额同样用负数存储，参与总资产计算时直接就是负的
-export const ACC = { CASH: 'cash', CREDIT: 'credit', DEBT: 'debt', INVESTMENT: 'investment' }
+// 账户类型：普通 / 信用 / 借入 / 借出 / 投资
+// 借入账户是没有额度、账单日这些概念的负债账户（借呗、房贷、借朋友的钱），
+// 余额用负数存储，计入总负债；原「欠款 / debt」口径已整合到借入
+// 借出账户是应收资产（别人欠你的钱），余额为正表示尚未收回，计入总资产
+export const ACC = { CASH: 'cash', CREDIT: 'credit', BORROW: 'borrow', LEND: 'lend', INVESTMENT: 'investment' }
 // 报销状态：不报销 / 待报销 / 已报销
 export const REIMBURSE = { NONE: 'none', PENDING: 'pending', DONE: 'done' }
 // 周期频率
@@ -80,6 +82,12 @@ const EXTRA_DDL = `
     enabled INTEGER DEFAULT 1,
     created_at TEXT DEFAULT (datetime('now','localtime'))
   );
+  CREATE TABLE IF NOT EXISTS account_types (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+    icon TEXT DEFAULT '🏷️', kind TEXT DEFAULT 'cash',
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+  );
 `
 
 // 老库补列定义：accounts 余额口径与信用账户信息
@@ -97,7 +105,9 @@ const ACCOUNT_COLUMNS = [
   ['interest_code', "TEXT DEFAULT ''"],
   ['interest_settled_date', "TEXT DEFAULT ''"],
   // 每日收益/盈亏自动入账开关
-  ['auto_earn', 'INTEGER DEFAULT 0']
+  ['auto_earn', 'INTEGER DEFAULT 0'],
+  // 自定义账户类型：为空表示用内置类型，余额口径仍由 type 决定
+  ['type_id', 'INTEGER']
 ]
 
 // 老库补列定义：交易扩展字段
@@ -107,7 +117,18 @@ const TRANSACTION_COLUMNS = [
   ['reimburse_status', "TEXT DEFAULT 'none'"],
   ['installment_id', 'INTEGER'],
   // 自动生成的收益账单标记：'' 手动 / 'interest' 货币基金 / 'fund_pnl' 基金盈亏
-  ['auto_source', "TEXT DEFAULT ''"]
+  ['auto_source', "TEXT DEFAULT ''"],
+  // 账户被删后流水仍要显示当时的账户名：删账户时把名字写进这两列
+  ['account_name_snapshot', "TEXT DEFAULT ''"],
+  ['to_account_name_snapshot', "TEXT DEFAULT ''"],
+  // 投资转账对持仓的影响（JSON），删除流水时据此冲正份额/成本/期初
+  ['share_effect', "TEXT DEFAULT ''"],
+  // 投资卖出时按成本价估算的已实现盈亏，单列留存供展示
+  ['realized_pnl', 'REAL DEFAULT 0'],
+  // 拆分记账：同一笔支出拆成多个分类时共用一个分组 id
+  ['split_group', "TEXT DEFAULT ''"],
+  // 退款关联：指向被退款的原始支出 id；退款本身以 type='expense' + 负数金额存储
+  ['refund_of', 'INTEGER']
 ]
 
 // 老库补列定义：预算可覆盖多个分类（逗号分隔的 id 集合）
@@ -123,13 +144,17 @@ async function tryInitSQLite() {
       database: DB_NAME, version: 1, encrypted: false, mode: 'no-encryption', readOnly: false
     })
     await CapacitorSQLite.open({ database: DB_NAME, readOnly: false })
-    // 建表属于无占位符 DDL，走 execute
-    await CapacitorSQLite.execute({ database: DB_NAME, statements: BASE_DDL })
-    await CapacitorSQLite.execute({ database: DB_NAME, statements: EXTRA_DDL })
+    // 建表属于无占位符 DDL，走 execute。
+    // transaction 必须显式传 false：插件这个参数默认 true，而 execute/run 只在
+    // 「有 lastId」时才 commit，DELETE/UPDATE/DDL 这类语句会只 BEGIN 不 COMMIT，
+    // 把事务漏在连接上，后面任何 beginTransaction 都会报 Already in transaction
+    await CapacitorSQLite.execute({ database: DB_NAME, statements: BASE_DDL, transaction: false })
+    await CapacitorSQLite.execute({ database: DB_NAME, statements: EXTRA_DDL, transaction: false })
     await ensureColumns('accounts', ACCOUNT_COLUMNS)
     await ensureColumns('transactions', TRANSACTION_COLUMNS)
     await ensureColumns('budgets', BUDGET_COLUMNS)
     await migrateLegacyBalance()
+    await migrateLegacyAccountKinds()
     useSQLite = true
     console.log('[DB] SQLite 初始化成功')
   } catch (e) {
@@ -140,12 +165,44 @@ async function tryInitSQLite() {
 
 // execute() 不支持参数绑定，带占位符的写操作必须走 run()
 async function runStatement(statement, values = []) {
-  return CapacitorSQLite.run({ database: DB_NAME, statement, values })
+  // 一定要显式 transaction: false：默认值是 true，而 runSQL 只在有 lastId（INSERT）时 commit，
+  // UPDATE / DELETE 会留下一个没人提交的事务，并导致后续手动事务炮 Already in transaction
+  return CapacitorSQLite.run({ database: DB_NAME, statement, values, transaction: false })
 }
 
 async function queryRows(statement, values = []) {
   const r = await CapacitorSQLite.query({ database: DB_NAME, statement, values })
   return r.values || []
+}
+
+// 插件留下的事务残留：开始新事务前先把它回滚掉
+// （旧版本没传 transaction 参数时，DELETE/UPDATE 会漏事务在连接上）
+async function resetStaleTransaction() {
+  try {
+    const res = await CapacitorSQLite.isTransactionActive({ database: DB_NAME })
+    if (res?.result) await CapacitorSQLite.rollbackTransaction({ database: DB_NAME })
+  } catch {
+    // 查不到就不管：真有问题 beginTransaction 会自己报错
+  }
+}
+
+// 把一串写操作包进事务：要么全成，要么回滚到执行前
+// 恢复备份这类「先清表再重写」的操作必须用它，
+// 否则中途报错会留下被清空的账本，用户除了重装没有别的办法
+async function inTransaction(fn) {
+  await resetStaleTransaction()
+  await CapacitorSQLite.beginTransaction({ database: DB_NAME })
+  try {
+    await fn()
+    await CapacitorSQLite.commitTransaction({ database: DB_NAME })
+  } catch (e) {
+    try {
+      await CapacitorSQLite.rollbackTransaction({ database: DB_NAME })
+    } catch {
+      // 连接已断开时回滚会失败，别用新错误盖住真正的原因
+    }
+    throw e
+  }
 }
 
 // 老版本数据库缺字段时自动补齐
@@ -155,7 +212,7 @@ async function ensureColumns(table, columns) {
     const existing = new Set(rows.map(v => v.name))
     for (const [name, definition] of columns) {
       if (!existing.has(name)) {
-        await CapacitorSQLite.execute({ database: DB_NAME, statements: `ALTER TABLE ${table} ADD COLUMN ${name} ${definition}` })
+        await CapacitorSQLite.execute({ database: DB_NAME, statements: `ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`, transaction: false })
       }
     }
   } catch (e) {
@@ -171,10 +228,21 @@ async function migrateLegacyBalance() {
     const version = Number(rows[0]?.user_version) || 0
     if (version >= 2) return
     await runStatement('UPDATE accounts SET initial_balance = COALESCE(balance, 0) WHERE COALESCE(initial_balance, 0) = 0')
-    await CapacitorSQLite.execute({ database: DB_NAME, statements: 'PRAGMA user_version = 2' })
+    await CapacitorSQLite.execute({ database: DB_NAME, statements: 'PRAGMA user_version = 2', transaction: false })
     console.log('[DB] 余额口径已迁移为期初余额')
   } catch (e) {
     console.warn('[DB] 余额口径迁移失败:', e.message)
+  }
+}
+
+// 一次性口径迁移：旧的「欠款 / debt」统一改成「借入 / borrow」
+// 幂等，每次启动跑一遍也不会有副作用；读取层的 normalizeKind 也会做同一层兼容
+async function migrateLegacyAccountKinds() {
+  try {
+    await runStatement("UPDATE accounts SET type='borrow' WHERE type='debt'")
+    await runStatement("UPDATE account_types SET kind='borrow' WHERE kind='debt'")
+  } catch (e) {
+    console.warn('[DB] 账户口径迁移失败:', e.message)
   }
 }
 
@@ -187,7 +255,8 @@ const LS_KEYS = {
   transactionTags: 'bk_transaction_tags',
   installments: 'bk_installments',
   recurring: 'bk_recurring_rules',
-  budgets: 'bk_budgets'
+  budgets: 'bk_budgets',
+  accountTypes: 'bk_account_types'
 }
 
 function lsGet(key) {
@@ -202,6 +271,18 @@ function lsNextId(key) {
 }
 function nowStr() {
   return new Date().toISOString().replace('T', ' ').substring(0, 19)
+}
+
+// localStorage 版的旧口径迁移：debt → borrow
+function migrateLocalAccountKinds() {
+  const accounts = lsGet('accounts')
+  if (accounts.some(a => a.type === 'debt')) {
+    lsSet('accounts', accounts.map(a => (a.type === 'debt' ? { ...a, type: 'borrow' } : a)))
+  }
+  const types = lsGet('accountTypes')
+  if (types.some(t => t.kind === 'debt')) {
+    lsSet('accountTypes', types.map(t => (t.kind === 'debt' ? { ...t, kind: 'borrow' } : t)))
+  }
 }
 function todayStr() {
   const d = new Date()
@@ -221,6 +302,7 @@ export function initDB() {
     }
     // 非原生或 SQLite 失败时使用 localStorage（已自动就绪）
     if (!useSQLite) {
+      migrateLocalAccountKinds()
       console.log('[DB] 使用 localStorage 存储数据')
     }
     await seedDefaultCategories()
@@ -266,9 +348,9 @@ function clampDay(v) {
 }
 
 function normalizeAccount(a) {
-  // 白名单必须同步登记新类型：否则存进去的 debt 读出来会被兜底成 cash，
-  // 欠款就变成正资产，净资产直接算反
-  const type = [ACC.CASH, ACC.CREDIT, ACC.DEBT, ACC.INVESTMENT].includes(a.type) ? a.type : ACC.CASH
+  // 口径统一走 normalizeKind：它会把旧 debt 迁成 borrow，
+  // 否则存进去的旧值读出来会被兜底成 cash，欠款就变成正资产，净资产直接算反
+  const type = normalizeKind(a.type)
   return {
     ...a,
     type,
@@ -284,6 +366,8 @@ function normalizeAccount(a) {
     interest_code: String(a.interest_code || '').trim(),
     interest_settled_date: a.interest_settled_date || '',
     auto_earn: Number(a.auto_earn) ? 1 : 0,
+    // 自定义类型 id：0 或缺失都视为未指定，展示层回落到内置类型
+    type_id: Number(a.type_id) || null,
     balance: Number(a.balance) || 0,
     sort_order: Number(a.sort_order) || 0
   }
@@ -293,7 +377,9 @@ function accountPayload(data) {
   return {
     name: String(data.name || '').trim(),
     icon: data.icon || '💰',
-    type: [ACC.CASH, ACC.CREDIT, ACC.INVESTMENT].includes(data.type) ? data.type : ACC.CASH,
+    // 借入 / 借出以前漏在白名单外，导入时被降级成普通账户：
+    // 负余额的借入会变成「负余额的卡」，净资产直接算错
+    type: normalizeKind(data.type),
     initial_balance: Number(data.initial_balance ?? data.balance) || 0,
     credit_limit: Number(data.credit_limit) || 0,
     bill_day: clampDay(data.bill_day),
@@ -306,6 +392,7 @@ function accountPayload(data) {
     interest_code: String(data.interest_code || '').trim(),
     interest_settled_date: data.interest_settled_date || '',
     auto_earn: Number(data.auto_earn) ? 1 : 0,
+    type_id: Number(data.type_id) || null,
     sort_order: Number(data.sort_order) || 0
   }
 }
@@ -325,7 +412,8 @@ function computeBalances(accounts, transactions) {
     if (t.type === TX.INCOME) {
       if (from !== undefined) map[t.account_id] += amount
     } else if (t.type === TX.EXPENSE) {
-      if (from !== undefined) map[t.account_id] -= amount
+      // 已报销的支出钱已回补原账户，不再扣余额（仍计入支出统计）
+      if (from !== undefined && t.reimburse_status !== REIMBURSE.DONE) map[t.account_id] -= amount
     } else if (t.type === TX.TRANSFER) {
       if (from !== undefined) map[t.account_id] -= amount
       if (to !== undefined) map[t.to_account_id] += amount
@@ -337,21 +425,29 @@ function computeBalances(accounts, transactions) {
 export async function getAccounts() {
   if (useSQLite) {
     const rows = await queryRows(`
-      SELECT a.*,
+      SELECT a.*, at.name AS type_name, at.icon AS type_icon,
         COALESCE(a.initial_balance, 0)
         + COALESCE((SELECT SUM(t.amount) FROM transactions t
             WHERE t.account_id = a.id AND t.type = 'income' AND t.date <= date('now','localtime')), 0)
         + COALESCE((SELECT SUM(t.amount) FROM transactions t
             WHERE t.to_account_id = a.id AND t.type = 'transfer' AND t.date <= date('now','localtime')), 0)
         - COALESCE((SELECT SUM(t.amount) FROM transactions t
-            WHERE t.account_id = a.id AND t.type IN ('expense','transfer') AND t.date <= date('now','localtime')), 0)
+            WHERE t.account_id = a.id AND t.type IN ('expense','transfer')
+              AND NOT (t.type = 'expense' AND COALESCE(t.reimburse_status, 'none') = 'done')
+              AND t.date <= date('now','localtime')), 0)
         AS computed_balance
       FROM accounts a
+      LEFT JOIN account_types at ON a.type_id = at.id
       ORDER BY a.sort_order ASC, a.id ASC
     `)
     return rows.map(r => normalizeAccount({ ...r, balance: r.computed_balance }))
   }
-  const accounts = lsGet('accounts').map(normalizeAccount)
+  const types = lsGet('accountTypes')
+  const typeById = new Map(types.map(t => [Number(t.id), t]))
+  const accounts = lsGet('accounts').map(a => {
+    const hit = typeById.get(Number(a.type_id) || 0)
+    return normalizeAccount({ ...a, type_name: hit?.name || '', type_icon: hit?.icon || '' })
+  })
   const balances = computeBalances(accounts, lsGet('transactions'))
   return accounts
     .map(a => ({ ...a, balance: balances[a.id] ?? a.initial_balance }))
@@ -364,11 +460,11 @@ export async function createAccount(data) {
     await runStatement(
       `INSERT INTO accounts
         (name,icon,type,initial_balance,credit_limit,bill_day,repay_day,market,symbol,shares,cost_price,
-         interest_code,interest_settled_date,auto_earn,sort_order,balance)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         interest_code,interest_settled_date,auto_earn,type_id,sort_order,balance)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [p.name, p.icon, p.type, p.initial_balance, p.credit_limit, p.bill_day, p.repay_day,
         p.market, p.symbol, p.shares, p.cost_price, p.interest_code, p.interest_settled_date,
-        p.auto_earn, p.sort_order, p.initial_balance]
+        p.auto_earn, p.type_id, p.sort_order, p.initial_balance]
     )
     return
   }
@@ -383,11 +479,11 @@ export async function updateAccount(data) {
   if (useSQLite) {
     await runStatement(
       `UPDATE accounts SET name=?,icon=?,type=?,initial_balance=?,credit_limit=?,bill_day=?,repay_day=?,
-        market=?,symbol=?,shares=?,cost_price=?,interest_code=?,interest_settled_date=?,auto_earn=?,sort_order=?
+        market=?,symbol=?,shares=?,cost_price=?,interest_code=?,interest_settled_date=?,auto_earn=?,type_id=?,sort_order=?
        WHERE id=?`,
       [p.name, p.icon, p.type, p.initial_balance, p.credit_limit, p.bill_day, p.repay_day,
         p.market, p.symbol, p.shares, p.cost_price, p.interest_code, p.interest_settled_date,
-        p.auto_earn, p.sort_order, id]
+        p.auto_earn, p.type_id, p.sort_order, id]
     )
     return
   }
@@ -395,6 +491,112 @@ export async function updateAccount(data) {
   const idx = items.findIndex(i => Number(i.id) === id)
   if (idx >= 0) Object.assign(items[idx], p)
   lsSet('accounts', items)
+}
+
+// 可局部更新的账户列（白名单，避免把 id / balance 这类派生列写坏）
+const ACCOUNT_PATCH_COLUMNS = new Set([
+  'name', 'icon', 'type', 'initial_balance', 'credit_limit', 'bill_day', 'repay_day',
+  'market', 'symbol', 'shares', 'cost_price', 'interest_code', 'interest_settled_date',
+  'auto_earn', 'type_id', 'sort_order'
+])
+
+/**
+ * 只改指定字段的账户更新
+ *
+ * 每日盈亏同步、收益页入账、AI 改持仓这类只动一两个字段的写回，绝不能把手里那整份账户快照
+ * 整行 update 回去：快照可能是几秒前读完、又等了一轮网络请求才写，期间用户刚关掉「每日盈亏」
+ * 开关的话，整行覆盖会把 auto_earn 恢复成旧值 1 —— 看起来就是「关掉之后又自动打开了」
+ */
+export async function patchAccount(id, fields = {}) {
+  const aid = Number(id)
+  if (!aid) return
+  const clean = {}
+  for (const [key, value] of Object.entries(fields || {})) {
+    // 白名单外与 undefined 一律不写：没传的字段保持库里现值，不能被写成空
+    if (!ACCOUNT_PATCH_COLUMNS.has(key) || value === undefined) continue
+    clean[key] = value
+  }
+  const keys = Object.keys(clean)
+  if (!keys.length) return
+
+  if (useSQLite) {
+    await runStatement(
+      `UPDATE accounts SET ${keys.map(k => `${k}=?`).join(',')} WHERE id=?`,
+      [...keys.map(k => clean[k]), aid]
+    )
+    return
+  }
+  const items = lsGet('accounts')
+  const idx = items.findIndex(i => Number(i.id) === aid)
+  if (idx >= 0) Object.assign(items[idx], clean)
+  lsSet('accounts', items)
+}
+
+// ========== 自定义账户类型 ==========
+// 用户只能定义「名称 + 图标 + 计量口径」，计算方式不能自创：
+// 余额/欠款/市值全部由 kind 决定，否则净资产、账单日、份额这些逻辑会失去依据
+function typePayload(data) {
+  const name = String(data.name || '').trim()
+  if (!name) throw new Error('类型名称不能为空')
+  if (name.length > 8) throw new Error('类型名称别超过 8 个字')
+  return {
+    name,
+    icon: String(data.icon || '').trim() || '🏷️',
+    kind: normalizeKind(data.kind),
+    sort_order: Number(data.sort_order) || 0
+  }
+}
+
+export async function getAccountTypes() {
+  if (useSQLite) {
+    const rows = await queryRows('SELECT * FROM account_types ORDER BY sort_order ASC, id ASC')
+    return rows.map(r => ({ ...r, id: Number(r.id), kind: normalizeKind(r.kind) }))
+  }
+  return lsGet('accountTypes')
+    .map(t => ({ ...t, id: Number(t.id), kind: normalizeKind(t.kind) }))
+    .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0) || a.id - b.id)
+}
+
+export async function saveAccountType(data) {
+  const p = typePayload(data)
+  const id = Number(data.id) || 0
+
+  if (useSQLite) {
+    if (id) {
+      await runStatement('UPDATE account_types SET name=?,icon=?,kind=?,sort_order=? WHERE id=?',
+        [p.name, p.icon, p.kind, p.sort_order, id])
+      // 改口径要让引用它的账户跟着变：展示叫「投资」，计算却按普通走会很难查
+      await runStatement('UPDATE accounts SET type=? WHERE type_id=?', [p.kind, id])
+      return
+    }
+    await runStatement('INSERT INTO account_types (name,icon,kind,sort_order) VALUES(?,?,?,?)',
+      [p.name, p.icon, p.kind, p.sort_order])
+    return
+  }
+
+  const items = lsGet('accountTypes')
+  if (id) {
+    const idx = items.findIndex(t => Number(t.id) === id)
+    if (idx >= 0) Object.assign(items[idx], p)
+    lsSet('accountTypes', items)
+    lsSet('accounts', lsGet('accounts').map(a => (Number(a.type_id) === id ? { ...a, type: p.kind } : a)))
+    return
+  }
+  items.push({ id: lsNextId('accountTypes'), ...p, created_at: nowStr() })
+  lsSet('accountTypes', items)
+}
+
+export async function deleteAccountType(id) {
+  const tid = Number(id) || 0
+  if (!tid) return
+  if (useSQLite) {
+    // 引用它的账户回落到内置类型：type 本来就是口径，置空 type_id 即可
+    await runStatement('UPDATE accounts SET type_id=NULL WHERE type_id=?', [tid])
+    await runStatement('DELETE FROM account_types WHERE id=?', [tid])
+    return
+  }
+  lsSet('accounts', lsGet('accounts').map(a => (Number(a.type_id) === tid ? { ...a, type_id: null } : a)))
+  lsSet('accountTypes', lsGet('accountTypes').filter(t => Number(t.id) !== tid))
 }
 
 // 批量写入账户顺序：拖拽排序用，只改 sort_order，不动其它字段
@@ -417,6 +619,12 @@ export async function saveAccountOrder(orderedIds) {
 export async function deleteAccount(id) {
   const aid = Number(id)
   if (useSQLite) {
+    // 删之前先把账户名写进关联流水的快照：账户没了，流水上的名字不能跟着变成「未知账户」，
+    // 用户翻历史账时仍要能认出这笔钱是从哪个账户出去的
+    const rows = await queryRows('SELECT name FROM accounts WHERE id=?', [aid])
+    const snap = String(rows[0]?.name || '')
+    await runStatement('UPDATE transactions SET account_name_snapshot=? WHERE account_id=?', [snap, aid])
+    await runStatement('UPDATE transactions SET to_account_name_snapshot=? WHERE to_account_id=?', [snap, aid])
     await runStatement('DELETE FROM accounts WHERE id=?', [aid])
     // 关联交易的账户引用置空，避免余额计算出错
     await runStatement('UPDATE transactions SET account_id=NULL WHERE account_id=?', [aid])
@@ -430,9 +638,13 @@ export async function deleteAccount(id) {
     await runStatement('UPDATE installments SET account_id=NULL WHERE account_id=?', [aid])
     return
   }
-  lsSet('accounts', lsGet('accounts').filter(i => Number(i.id) !== aid))
+  const remaining = lsGet('accounts')
+  const snap = String(remaining.find(i => Number(i.id) === aid)?.name || '')
+  lsSet('accounts', remaining.filter(i => Number(i.id) !== aid))
   lsSet('transactions', lsGet('transactions').map(t => ({
     ...t,
+    account_name_snapshot: Number(t.account_id) === aid ? snap : t.account_name_snapshot,
+    to_account_name_snapshot: Number(t.to_account_id) === aid ? snap : t.to_account_name_snapshot,
     account_id: Number(t.account_id) === aid ? null : t.account_id,
     to_account_id: Number(t.to_account_id) === aid ? null : t.to_account_id
   })))
@@ -483,11 +695,15 @@ export async function createTag(data) {
 export async function updateTag(data) {
   const id = Number(data.id)
   const name = String(data.name || '').trim()
+  if (!name) throw new Error('标签名称不能为空')
   if (useSQLite) {
+    const dup = await queryRows('SELECT id FROM tags WHERE name=? AND id<>?', [name, id])
+    if (dup.length) throw new Error('标签已存在')
     await runStatement('UPDATE tags SET name=?,sort_order=? WHERE id=?', [name, Number(data.sort_order) || 0, id])
     return
   }
   const items = lsGet('tags')
+  if (items.some(t => t.name === name && Number(t.id) !== id)) throw new Error('标签已存在')
   const idx = items.findIndex(i => Number(i.id) === id)
   if (idx >= 0) Object.assign(items[idx], { name, sort_order: Number(data.sort_order) || 0 })
   lsSet('tags', items)
@@ -549,15 +765,24 @@ export async function createCategory(data) {
 }
 
 export async function updateCategory(data) {
+  const id = Number(data.id)
+  const name = String(data.name || '').trim()
+  const type = data.type || 'expense'
+  if (!name) throw new Error('分类名称不能为空')
   if (useSQLite) {
+    const dup = await queryRows('SELECT id FROM categories WHERE name=? AND type=? AND id<>?', [name, type, id])
+    if (dup.length) throw new Error('分类已存在')
     await runStatement('UPDATE categories SET name=?,icon=?,type=?,sort_order=? WHERE id=?',
-      [data.name, data.icon || '📌', data.type || 'expense', Number(data.sort_order) || 0, Number(data.id)])
+      [name, data.icon || '📌', type, Number(data.sort_order) || 0, id])
     return
   }
   const items = lsGet('categories')
-  const idx = items.findIndex(i => Number(i.id) === Number(data.id))
+  if (items.some(c => c.name === name && (c.type || 'expense') === type && Number(c.id) !== id)) {
+    throw new Error('分类已存在')
+  }
+  const idx = items.findIndex(i => Number(i.id) === id)
   if (idx >= 0) Object.assign(items[idx], {
-    name: data.name, icon: data.icon || '📌', type: data.type || 'expense', sort_order: Number(data.sort_order) || 0
+    name, icon: data.icon || '📌', type, sort_order: Number(data.sort_order) || 0
   })
   lsSet('categories', items)
 }
@@ -604,6 +829,84 @@ export async function deleteCategory(id) {
 }
 
 // ========== 交易记录 ==========
+function round2(n) {
+  return Math.round((Number(n) || 0) * 100) / 100
+}
+
+function round4(n) {
+  return Math.round((Number(n) || 0) * 10000) / 10000
+}
+
+function round6(n) {
+  return Math.round((Number(n) || 0) * 1000000) / 1000000
+}
+
+function parseShareEffect(raw) {
+  if (!raw) return []
+  if (Array.isArray(raw)) return raw
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function serializeShareEffect(patches = []) {
+  const legs = (Array.isArray(patches) ? patches : [])
+    .map(p => ({
+      account_id: Number(p.id),
+      share_delta: round6(p.share_delta),
+      cost_basis_delta: round6(p.cost_basis_delta),
+      initial_delta: round2(p.initial_delta)
+    }))
+    .filter(leg => leg.account_id && (
+      Math.abs(leg.share_delta) > 1e-9 ||
+      Math.abs(leg.cost_basis_delta) > 1e-6 ||
+      Math.abs(leg.initial_delta) > 0.000001
+    ))
+  return legs.length ? JSON.stringify(legs) : ''
+}
+
+// 把一条持仓变更腿反向叠加回当前账户：按成本基数重算平均成本，避免恢复旧成本价覆盖之后发生的交易
+function reversedAccountFields(cur = {}, leg = {}) {
+  const curShares = Number(cur.shares) || 0
+  const curCost = Number(cur.cost_price) || 0
+  const curInitial = Number(cur.initial_balance) || 0
+  const newShares = Math.max(round6(curShares - (Number(leg.share_delta) || 0)), 0)
+  const basis = curShares * curCost - (Number(leg.cost_basis_delta) || 0)
+  const newCost = newShares > 0 ? round4(Math.max(basis, 0) / newShares) : 0
+  const newInitial = round2(curInitial - (Number(leg.initial_delta) || 0))
+  return { shares: newShares, cost_price: newCost, initial_balance: newInitial }
+}
+
+async function reverseShareEffectSQLite(raw) {
+  for (const leg of parseShareEffect(raw)) {
+    const aid = Number(leg.account_id)
+    if (!aid) continue
+    const rows = await queryRows('SELECT shares, cost_price, initial_balance FROM accounts WHERE id=?', [aid])
+    if (!rows.length) continue
+    const next = reversedAccountFields(rows[0], leg)
+    await runStatement(
+      'UPDATE accounts SET shares=?, cost_price=?, initial_balance=? WHERE id=?',
+      [next.shares, next.cost_price, next.initial_balance, aid]
+    )
+  }
+}
+
+function reverseShareEffectLocal(raw) {
+  const legs = parseShareEffect(raw)
+  if (!legs.length) return
+  const accounts = lsGet('accounts')
+  const byId = new Map(accounts.map(a => [Number(a.id), a]))
+  for (const leg of legs) {
+    const acc = byId.get(Number(leg.account_id))
+    if (!acc) continue
+    Object.assign(acc, reversedAccountFields(acc, leg))
+  }
+  lsSet('accounts', accounts)
+}
+
 function normalizeTx(t) {
   return {
     ...t,
@@ -619,30 +922,48 @@ function normalizeTx(t) {
     reimburse_status: [REIMBURSE.NONE, REIMBURSE.PENDING, REIMBURSE.DONE].includes(t.reimburse_status)
       ? t.reimburse_status : REIMBURSE.NONE,
     // 系统自动生成的收益账单，界面据此标注「自动」并做去重
-    auto_source: t.auto_source || ''
+    auto_source: t.auto_source || '',
+    share_effect: t.share_effect || '',
+    realized_pnl: Number(t.realized_pnl) || 0,
+    split_group: String(t.split_group || ''),
+    refund_of: t.refund_of == null || t.refund_of === '' ? null : Number(t.refund_of)
   }
 }
 
 function txPayload(data) {
-  const type = [TX.EXPENSE, TX.INCOME, TX.TRANSFER].includes(data.type) ? data.type : TX.EXPENSE
+  const refundOf = data.refund_of == null || data.refund_of === '' ? null : Number(data.refund_of)
+  const rawAmount = Number(data.amount) || 0
+  // 退款是原支出的冲减：统一存成 expense + 负数金额，余额/报表/预算都按加法自然冲减
+  const amount = refundOf ? -Math.abs(rawAmount) : rawAmount
+  const type = refundOf
+    ? TX.EXPENSE
+    : ([TX.EXPENSE, TX.INCOME, TX.TRANSFER].includes(data.type) ? data.type : TX.EXPENSE)
   const payload = {
     type,
-    amount: Number(data.amount) || 0,
+    amount,
     category_id: type === TX.TRANSFER ? null : (data.category_id || null),
     account_id: data.account_id || null,
     to_account_id: type === TX.TRANSFER ? (data.to_account_id || null) : null,
     merchant: data.merchant || '',
     note: data.note || '',
-    reimburse_status: type === TX.TRANSFER
+    reimburse_status: type === TX.TRANSFER || refundOf
       ? REIMBURSE.NONE
       : ([REIMBURSE.NONE, REIMBURSE.PENDING, REIMBURSE.DONE].includes(data.reimburse_status)
         ? data.reimburse_status : REIMBURSE.NONE),
     installment_id: data.installment_id || null,
     auto_source: String(data.auto_source || ''),
+    share_effect: typeof data.share_effect === 'string'
+      ? data.share_effect
+      : (data.share_effect ? JSON.stringify(data.share_effect) : ''),
+    realized_pnl: Number(data.realized_pnl) || 0,
+    split_group: String(data.split_group || ''),
+    refund_of: refundOf,
     date: data.date
   }
   if (!payload.date) throw new Error('缺少记账日期')
-  if (payload.amount <= 0) throw new Error('金额必须大于 0')
+  if (refundOf ? !(Math.abs(rawAmount) > 0) : payload.amount <= 0) {
+    throw new Error(refundOf ? '退款金额必须大于 0' : '金额必须大于 0')
+  }
   if (type === TX.TRANSFER) {
     if (!payload.account_id || !payload.to_account_id) throw new Error('请选择转出和转入账户')
     if (Number(payload.account_id) === Number(payload.to_account_id)) throw new Error('转出和转入账户不能相同')
@@ -675,18 +996,22 @@ function joinTransactions(transactions) {
       ...normalizeTx(t),
       category_name: cat?.name,
       category_icon: cat?.icon,
-      account_name: acc?.name,
+      account_name: acc?.name || t.account_name_snapshot || undefined,
       account_icon: acc?.icon,
-      to_account_name: toAcc?.name,
+      // 流水列表按账户口径显示借出/收回/买入/卖出等操作名
+      account_type: acc?.type || '',
+      to_account_name: toAcc?.name || t.to_account_name_snapshot || undefined,
       to_account_icon: toAcc?.icon,
+      to_account_type: toAcc?.type || '',
       tags: tagMap[id] || []
     }
   })
 }
 
 const TX_SELECT = `SELECT t.*, c.name as category_name, c.icon as category_icon,
-    a.name as account_name, a.icon as account_icon,
-    b.name as to_account_name, b.icon as to_account_icon
+    -- 账户删了也要能看出这笔钱从哪个账户来：删账户时名字已存进快照列
+    COALESCE(a.name, t.account_name_snapshot) as account_name, a.icon as account_icon, a.type as account_type,
+    COALESCE(b.name, t.to_account_name_snapshot) as to_account_name, b.icon as to_account_icon, b.type as to_account_type
   FROM transactions t
   LEFT JOIN categories c ON t.category_id = c.id
   LEFT JOIN accounts a ON t.account_id = a.id
@@ -708,10 +1033,12 @@ async function attachTags(rows) {
     ...normalizeTx(r),
     account_name: r.account_name,
     account_icon: r.account_icon,
+    account_type: r.account_type || '',
     category_name: r.category_name,
     category_icon: r.category_icon,
     to_account_name: r.to_account_name,
     to_account_icon: r.to_account_icon,
+    to_account_type: r.to_account_type || '',
     tags: map[Number(r.id)] || []
   }))
 }
@@ -729,8 +1056,11 @@ function buildFilter(options = {}) {
     values.push(Number(options.accountId), Number(options.accountId))
   }
   if (options.categoryId) { conditions.push('t.category_id=?'); values.push(Number(options.categoryId)) }
+  // 未分类：分类被删后留下的账单（category_id 为 NULL），搜索页的「未分类」和报表分类行都靠它
+  if (options.uncategorized) { conditions.push('t.category_id IS NULL') }
   if (options.reimburseStatus) { conditions.push('t.reimburse_status=?'); values.push(options.reimburseStatus) }
   if (options.installmentId) { conditions.push('t.installment_id=?'); values.push(Number(options.installmentId)) }
+  if (options.refundOf) { conditions.push('t.refund_of=?'); values.push(Number(options.refundOf)) }
   if (options.keyword) {
     conditions.push('(COALESCE(t.note,\'\') LIKE ? OR COALESCE(t.merchant,\'\') LIKE ?)')
     const kw = `%${options.keyword}%`
@@ -751,8 +1081,10 @@ function matchesFilter(t, options = {}) {
     if (Number(t.account_id) !== aid && Number(t.to_account_id) !== aid) return false
   }
   if (options.categoryId && Number(t.category_id) !== Number(options.categoryId)) return false
+  if (options.uncategorized && t.category_id != null) return false
   if (options.reimburseStatus && t.reimburse_status !== options.reimburseStatus) return false
   if (options.installmentId && Number(t.installment_id) !== Number(options.installmentId)) return false
+  if (options.refundOf && Number(t.refund_of) !== Number(options.refundOf)) return false
   if (options.keyword) {
     // 与 SQLite 分支保持一致：只匹配备注与商家，避免两种存储引擎行为不同
     const kw = String(options.keyword).toLowerCase()
@@ -867,30 +1199,80 @@ async function saveTagsFor(txId, tagIds) {
   lsSet('transactionTags', links)
 }
 
-export async function createTransaction(data) {
-  const p = txPayload(data)
-  if (useSQLite) {
-    const res = await runStatement(
-      `INSERT INTO transactions
-        (type,amount,category_id,account_id,to_account_id,merchant,note,reimburse_status,installment_id,auto_source,date)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-      [p.type, p.amount, p.category_id, p.account_id, p.to_account_id, p.merchant,
-        p.note, p.reimburse_status, p.installment_id, p.auto_source, p.date]
-    )
-    let newId = Number(res?.changes?.lastId) || 0
-    if (!newId) {
-      const rows = await queryRows('SELECT last_insert_rowid() as id')
-      newId = Number(rows[0]?.id) || 0
-    }
-    await saveTagsFor(newId, data.tag_ids)
-    return newId
+async function insertTransactionSQLite(p, tagIds) {
+  const res = await runStatement(
+    `INSERT INTO transactions
+      (type,amount,category_id,account_id,to_account_id,merchant,note,reimburse_status,installment_id,auto_source,share_effect,realized_pnl,split_group,refund_of,date)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [p.type, p.amount, p.category_id, p.account_id, p.to_account_id, p.merchant,
+      p.note, p.reimburse_status, p.installment_id, p.auto_source, p.share_effect, p.realized_pnl, p.split_group, p.refund_of, p.date]
+  )
+  let newId = Number(res?.changes?.lastId) || 0
+  if (!newId) {
+    const rows = await queryRows('SELECT last_insert_rowid() as id')
+    newId = Number(rows[0]?.id) || 0
   }
+  await saveTagsFor(newId, tagIds)
+  return newId
+}
+
+async function insertTransactionLS(p, tagIds) {
   const items = lsGet('transactions')
   const newId = lsNextId('transactions')
   items.push({ id: newId, ...p, created_at: nowStr() })
   lsSet('transactions', items)
-  await saveTagsFor(newId, data.tag_ids)
+  await saveTagsFor(newId, tagIds)
   return newId
+}
+
+export async function createTransaction(data) {
+  const p = txPayload(data)
+  if (useSQLite) return insertTransactionSQLite(p, data.tag_ids)
+  return insertTransactionLS(p, data.tag_ids)
+}
+
+/**
+ * 记一笔转账，同时把投资账户的持仓一起改掉
+ *
+ * 投资账户的钱是「份额 × 行情价」，只记流水的话市值一分都不会变：
+ * 基金卖了账户里还是原来的市值，买入时份额不涨、转进去的钱也变不成持仓。
+ * patches 由调用方按当前账户状态算好（见 utils/investmentTransfer），
+ * 这里只负责「份额 / 成本价 / 期初余额」与流水一起落地，要么都成要么都不成。
+ */
+export async function createTransferWithShares(data, patches = []) {
+  const list = Array.isArray(patches) ? patches : []
+  if (!list.length) return createTransaction(data)
+  // 把持仓变化记在流水上，删交易时才能反向冲正
+  const effect = serializeShareEffect(list)
+  const p = txPayload({ ...data, share_effect: data.share_effect || effect })
+
+  if (useSQLite) {
+    let newId = 0
+    await inTransaction(async () => {
+      for (const patch of list) {
+        await runStatement(
+          'UPDATE accounts SET shares=?, cost_price=?, initial_balance=? WHERE id=?',
+          [Number(patch.shares) || 0, Number(patch.cost_price) || 0, Number(patch.initial_balance) || 0, Number(patch.id)]
+        )
+      }
+      newId = await insertTransactionSQLite(p, data.tag_ids)
+    })
+    return newId
+  }
+
+  // localStorage 没有事务：先改份额再插流水。万一插流水失败，最坏情况是「持仓变了、流水没写上」，
+  // 用户去账户页改回份额即可；反过来先插流水，会留下一笔「钱走了、持仓没动」的错账，更难发现
+  const accounts = lsGet('accounts')
+  const byId = new Map(accounts.map(a => [Number(a.id), a]))
+  for (const patch of list) {
+    const acc = byId.get(Number(patch.id))
+    if (!acc) continue
+    acc.shares = Number(patch.shares) || 0
+    acc.cost_price = Number(patch.cost_price) || 0
+    acc.initial_balance = Number(patch.initial_balance) || 0
+  }
+  lsSet('accounts', accounts)
+  return insertTransactionLS(p, data.tag_ids)
 }
 
 // 批量写入：导入外部账单时用，避免逐条 await 造成 O(n²)
@@ -902,11 +1284,14 @@ export async function createTransactionsBatch(list) {
   if (useSQLite) {
     const set = rows.map(p => ({
       statement: `INSERT INTO transactions
-        (type,amount,category_id,account_id,to_account_id,merchant,note,reimburse_status,installment_id,auto_source,date)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+        (type,amount,category_id,account_id,to_account_id,merchant,note,reimburse_status,installment_id,auto_source,share_effect,realized_pnl,split_group,refund_of,date)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       values: [p.type, p.amount, p.category_id, p.account_id, p.to_account_id,
-        p.merchant, p.note, p.reimburse_status, p.installment_id, p.auto_source, p.date]
+        p.merchant, p.note, p.reimburse_status, p.installment_id, p.auto_source,
+        p.share_effect, p.realized_pnl, p.split_group, p.refund_of, p.date]
     }))
+    // 批量写入自带事务，先清掉可能残留的事务，否则 executeSet 的 BEGIN 会直接报错
+    await resetStaleTransaction()
     await CapacitorSQLite.executeSet({ database: DB_NAME, set, transaction: true })
     return rows.length
   }
@@ -922,58 +1307,277 @@ export async function createTransactionsBatch(list) {
 
 export async function updateTransaction(data) {
   const id = Number(data.id)
-  // 编辑表单里没有 auto_source 字段，未显式传入时沿用原值，
-  // 否则把一笔自动收益改成手动，下次同步会重复补记一天
-  let autoSource = data.auto_source
-  if (autoSource === undefined) {
-    const prev = await getTransactionById(id)
-    autoSource = prev?.auto_source || ''
+  // 编辑表单里没有 auto_source / share_effect / realized_pnl / split_group，未显式传入时沿用原值：
+  // auto_source 丢了会让自动收益被重复补记；share_effect 丢了则删除时无法冲正持仓
+  const prev = await getTransactionById(id)
+  const autoSource = data.auto_source === undefined ? (prev?.auto_source || '') : data.auto_source
+  const shareEffect = data.share_effect === undefined ? (prev?.share_effect || '') : data.share_effect
+  const realizedPnl = data.realized_pnl === undefined ? (prev?.realized_pnl || 0) : data.realized_pnl
+  const splitGroup = data.split_group === undefined ? (prev?.split_group || '') : data.split_group
+  const refundOf = data.refund_of === undefined ? (prev?.refund_of ?? null) : (data.refund_of || null)
+  const p = txPayload({
+    ...data, auto_source: autoSource, share_effect: shareEffect,
+    realized_pnl: realizedPnl, split_group: splitGroup, refund_of: refundOf
+  })
+  // 退款记录：不能改成非退款或其他原支出，金额也不能超过原支出可退余额
+  if (prev?.refund_of) {
+    if (Number(refundOf) !== Number(prev.refund_of)) throw new Error('退款记录不能改绑到其他支出')
+    const original = await getTransactionById(prev.refund_of)
+    const others = await getTransactions({ refundOf: prev.refund_of })
+    const otherSum = round2(others.filter(t => Number(t.id) !== id)
+      .reduce((sum, t) => sum + Math.abs(Number(t.amount) || 0), 0))
+    const remain = round2((Number(original?.amount) || 0) - otherSum)
+    if (Math.abs(p.amount) > remain + 0.005) {
+      throw new Error(`退款金额超过可退余额 ¥${Math.max(remain, 0).toFixed(2)}`)
+    }
+  } else if (prev && !prev.refund_of) {
+    // 原支出已经退过款：不能删改成比已退款总额更小，也不能改成收入/转账
+    const refunds = await getTransactions({ refundOf: prev.id })
+    if (refunds.length) {
+      const refunded = round2(refunds.reduce((sum, t) => sum + Math.abs(Number(t.amount) || 0), 0))
+      if (p.type !== TX.EXPENSE || p.amount + 0.005 < refunded) {
+        throw new Error(`这笔支出已有退款 ¥${refunded.toFixed(2)}，金额不能低于已退款总额且不能改类型`)
+      }
+    }
   }
-  const p = txPayload({ ...data, auto_source: autoSource })
+  // 投资转账的金额与账户绑定着当时改过的持仓，直接改会让账实不一致，统一拦成删除后重记
+  if (prev && prev.type === TX.TRANSFER && (
+    prev.share_effect || prev.account_type === 'investment' || prev.to_account_type === 'investment'
+  )) {
+    const moneyChanged = Math.abs((Number(prev.amount) || 0) - (Number(p.amount) || 0)) >= 0.005
+    const targetChanged = prev.type !== p.type ||
+      Number(prev.account_id) !== Number(p.account_id) ||
+      Number(prev.to_account_id) !== Number(p.to_account_id)
+    if (moneyChanged || targetChanged) {
+      throw new Error('这条投资转账已联动持仓，金额和账户不能直接修改，请删除后重新记一笔')
+    }
+  }
   if (useSQLite) {
     await runStatement(
       `UPDATE transactions SET type=?,amount=?,category_id=?,account_id=?,to_account_id=?,
-        merchant=?,note=?,reimburse_status=?,installment_id=?,auto_source=?,date=? WHERE id=?`,
+        merchant=?,note=?,reimburse_status=?,installment_id=?,auto_source=?,share_effect=?,realized_pnl=?,split_group=?,refund_of=?,date=? WHERE id=?`,
       [p.type, p.amount, p.category_id, p.account_id, p.to_account_id, p.merchant,
-        p.note, p.reimburse_status, p.installment_id, p.auto_source, p.date, id]
+        p.note, p.reimburse_status, p.installment_id, p.auto_source, p.share_effect, p.realized_pnl, p.split_group, p.refund_of, p.date, id]
     )
-    await saveTagsFor(id, data.tag_ids)
+    if (Array.isArray(data.tag_ids)) await saveTagsFor(id, data.tag_ids)
     return
   }
   const items = lsGet('transactions')
   const idx = items.findIndex(i => Number(i.id) === id)
   if (idx >= 0) Object.assign(items[idx], p)
   lsSet('transactions', items)
-  await saveTagsFor(id, data.tag_ids)
+  if (Array.isArray(data.tag_ids)) await saveTagsFor(id, data.tag_ids)
+}
+
+// 拆分记账：多条支出流水共用一个 split_group，一次事务写入
+export async function createSplitTransactions(list) {
+  if (!Array.isArray(list) || !list.length) return 0
+  if (useSQLite) {
+    await inTransaction(async () => {
+      for (const item of list) {
+        const p = txPayload(item)
+        await insertTransactionSQLite(p, item.tag_ids)
+      }
+    })
+    return list.length
+  }
+  for (const item of list) {
+    const p = txPayload(item)
+    await insertTransactionLS(p, item.tag_ids)
+  }
+  return list.length
 }
 
 export async function deleteTransaction(id) {
   const tid = Number(id)
   if (useSQLite) {
+    const rows = await queryRows('SELECT share_effect, refund_of FROM transactions WHERE id=?', [tid])
+    const effect = rows[0]?.share_effect || ''
+    if (rows.length && !rows[0]?.refund_of) {
+      const refs = await queryRows('SELECT COUNT(*) as n FROM transactions WHERE refund_of=?', [tid])
+      if (Number(refs[0]?.n) > 0) throw new Error('这笔支出已有退款记录，请先删除对应的退款记录')
+    }
+    if (parseShareEffect(effect).length) {
+      await inTransaction(async () => {
+        await reverseShareEffectSQLite(effect)
+        await runStatement('DELETE FROM transaction_tags WHERE transaction_id=?', [tid])
+        await runStatement('DELETE FROM transactions WHERE id=?', [tid])
+      })
+      return
+    }
     await runStatement('DELETE FROM transaction_tags WHERE transaction_id=?', [tid])
     await runStatement('DELETE FROM transactions WHERE id=?', [tid])
     return
   }
-  lsSet('transactions', lsGet('transactions').filter(i => Number(i.id) !== tid))
+  const items = lsGet('transactions')
+  const target = items.find(i => Number(i.id) === tid)
+  if (target && !target.refund_of && items.some(i => Number(i.refund_of) === tid)) {
+    throw new Error('这笔支出已有退款记录，请先删除对应的退款记录')
+  }
+  if (target?.share_effect) reverseShareEffectLocal(target.share_effect)
+  lsSet('transactions', items.filter(i => Number(i.id) !== tid))
   lsSet('transactionTags', lsGet('transactionTags').filter(l => Number(l.transaction_id) !== tid))
+}
+
+// 登记一笔退款：金额存为负数 expense，自动冲减账户余额、报表支出与预算已用
+// 支持多次部分退款，累计不能超过原支出金额
+export async function createRefund({ original_id, amount, account_id, date, note, merchant } = {}) {
+  const originalId = Number(original_id)
+  if (!originalId) throw new Error('请指定要退款的支出')
+  const original = await getTransactionById(originalId)
+  if (!original) throw new Error('原支出记录不存在')
+  if (original.type !== TX.EXPENSE || original.refund_of || (Number(original.amount) || 0) <= 0) {
+    throw new Error('只有普通支出可以退款')
+  }
+  if (original.auto_source) throw new Error('自动生成的收益/调整账单不支持退款')
+  const refunds = await getTransactions({ refundOf: originalId })
+  const refunded = round2(refunds.reduce((sum, t) => sum + Math.abs(Number(t.amount) || 0), 0))
+  const remain = round2((Number(original.amount) || 0) - refunded)
+  const amt = round2(Math.abs(Number(amount) || 0))
+  if (!(amt > 0)) throw new Error('请输入退款金额')
+  if (amt > remain + 0.005) throw new Error(`退款金额超过可退余额 ¥${Math.max(remain, 0).toFixed(2)}`)
+  const targetAccountId = Number(account_id) || Number(original.account_id)
+  if (!targetAccountId) throw new Error('请选择退款到账账户')
+  const accounts = await getAccounts()
+  if (!accounts.some(a => Number(a.id) === targetAccountId)) throw new Error('退款到账账户不存在')
+  const refundId = await createTransaction({
+    type: TX.EXPENSE,
+    amount: -amt,
+    category_id: original.category_id || null,
+    account_id: targetAccountId,
+    merchant: merchant || original.merchant || '',
+    note: note || `退款：${original.note || original.merchant || '原支出'}`,
+    date: date || todayStr(),
+    refund_of: originalId
+  })
+  return { id: refundId, amount: amt, remaining: round2(remain - amt) }
 }
 
 // 批量把「待报销」标记为「已报销」：报销到账后一次性处理一批，不用逐笔进编辑页
 export async function markTransactionsReimbursed(ids) {
+  return setTransactionsReimburseStatus(ids, REIMBURSE.DONE, { onlyPending: true })
+}
+
+// 批量修改报销状态：none / pending / done，只作用于非退款支出
+export async function setTransactionsReimburseStatus(ids, status, { onlyPending = false } = {}) {
   const list = (Array.isArray(ids) ? ids : []).map(Number).filter(Boolean)
   if (!list.length) return 0
+  if (![REIMBURSE.NONE, REIMBURSE.PENDING, REIMBURSE.DONE].includes(status)) {
+    throw new Error('无效的报销状态')
+  }
   if (useSQLite) {
+    let changed = 0
     for (const id of list) {
-      await runStatement("UPDATE transactions SET reimburse_status='done' WHERE id=? AND reimburse_status='pending'", [id])
+      const rows = await queryRows('SELECT type, refund_of, reimburse_status FROM transactions WHERE id=?', [id])
+      const t = rows[0]
+      if (!t || t.type !== TX.EXPENSE || t.refund_of) continue
+      if (onlyPending && t.reimburse_status !== REIMBURSE.PENDING) continue
+      await runStatement('UPDATE transactions SET reimburse_status=? WHERE id=?', [status, id])
+      changed++
     }
-    return list.length
+    return changed
   }
   const set = new Set(list)
-  lsSet('transactions', lsGet('transactions').map(t =>
-    set.has(Number(t.id)) && t.reimburse_status === REIMBURSE.PENDING
-      ? { ...t, reimburse_status: REIMBURSE.DONE }
-      : t))
-  return list.length
+  let changed = 0
+  lsSet('transactions', lsGet('transactions').map(t => {
+    if (!set.has(Number(t.id)) || t.type !== TX.EXPENSE || t.refund_of) return t
+    if (onlyPending && t.reimburse_status !== REIMBURSE.PENDING) return t
+    changed++
+    return { ...t, reimburse_status: status }
+  }))
+  return changed
+}
+
+// 批量改分类：仅限支出 / 收入（转账与退款不参与）
+export async function batchSetTransactionCategory(ids, categoryId) {
+  const list = (Array.isArray(ids) ? ids : []).map(Number).filter(Boolean)
+  const cid = Number(categoryId)
+  if (!list.length || !cid) return 0
+  const category = (await getCategories()).find(c => Number(c.id) === cid)
+  if (!category) throw new Error('分类不存在')
+  let changed = 0
+  for (const id of list) {
+    const t = await getTransactionById(id)
+    if (!t || t.type === TX.TRANSFER || t.refund_of) continue
+    if (t.type !== category.type) continue
+    await updateTransaction({ ...t, id, category_id: cid })
+    changed++
+  }
+  if (!changed) throw new Error('所选记录里没有适用这个分类的账单')
+  return changed
+}
+
+// 批量改账户：仅限普通/信用账户的支出与收入
+// 注意不要用整行快照写回，这里逐条取最新记录只改 account_id 并走 updateTransaction 校验
+export async function batchSetTransactionAccount(ids, accountId) {
+  const list = (Array.isArray(ids) ? ids : []).map(Number).filter(Boolean)
+  const aid = Number(accountId)
+  if (!list.length || !aid) return 0
+  const accounts = await getAccounts()
+  const acc = accounts.find(a => Number(a.id) === aid)
+  if (!acc) throw new Error('账户不存在')
+  if (!['cash', 'credit'].includes(acc.type)) throw new Error('只能改到普通或信用账户')
+  let changed = 0
+  for (const id of list) {
+    const t = await getTransactionById(id)
+    if (!t || t.type === TX.TRANSFER) continue
+    await updateTransaction({ ...t, id, account_id: aid })
+    changed++
+  }
+  if (!changed) throw new Error('所选记录里没有可改账户的收支账单')
+  return changed
+}
+
+// 批量追加标签：已有标签自动跳过
+export async function batchAddTransactionTags(ids, tagIds) {
+  const list = (Array.isArray(ids) ? ids : []).map(Number).filter(Boolean)
+  const tags = [...new Set((Array.isArray(tagIds) ? tagIds : []).map(Number).filter(Boolean))]
+  if (!list.length || !tags.length) return 0
+  if (useSQLite) {
+    let count = 0
+    await inTransaction(async () => {
+      for (const id of list) {
+        for (const tagId of tags) {
+          await runStatement('INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES(?,?)', [id, tagId])
+        }
+        count++
+      }
+    })
+    return count
+  }
+  const links = lsGet('transactionTags')
+  const exists = new Set(links.map(l => `${Number(l.transaction_id)}:${Number(l.tag_id)}`))
+  let count = 0
+  for (const id of list) {
+    for (const tagId of tags) {
+      const key = `${id}:${tagId}`
+      if (!exists.has(key)) {
+        exists.add(key)
+        links.push({ transaction_id: id, tag_id: tagId })
+      }
+    }
+    count++
+  }
+  lsSet('transactionTags', links)
+  return count
+}
+
+// 批量删除：先整体预检（原支出已有退款的不能删），再逐条走 deleteTransaction 冲正持仓
+export async function batchDeleteTransactions(ids) {
+  const list = (Array.isArray(ids) ? ids : []).map(Number).filter(Boolean)
+  if (!list.length) return 0
+  const all = await getTransactions()
+  const refundTargets = new Set(all.filter(t => t.refund_of).map(t => Number(t.refund_of)))
+  const blocked = list.filter(id => refundTargets.has(id))
+  if (blocked.length) {
+    throw new Error(`所选中有 ${blocked.length} 笔支出已有退款记录，请先删除对应退款记录`)
+  }
+  let count = 0
+  for (const id of list) {
+    await deleteTransaction(id)
+    count++
+  }
+  return count
 }
 
 // 批量删除（分期整组、周期清理时使用）
@@ -1035,7 +1639,7 @@ export async function getCategoryTotals(yearMonth, type = TX.EXPENSE) {
   return Object.values(map).sort((a, b) => b.total - a.total)
 }
 
-// 净资产 = 普通账户余额 + 信用卡余额（负数即欠款）+ 投资市值由调用方补齐
+// 净资产 = 普通 / 借出账户余额 + 信用卡 / 借入余额（负数即欠款）+ 投资市值由调用方补齐
 export async function getAssetSummary() {
   const accounts = await getAccounts()
   return accounts.reduce((sum, a) => sum + (a.type === ACC.INVESTMENT ? 0 : Number(a.balance) || 0), 0)
@@ -1497,7 +2101,79 @@ export async function deleteBudget(id) {
 }
 
 // ========== 导出 / 导入 ==========
-const EXPORT_VERSION = 3
+// v5：带上自定义账户类型；老备份没有 accountTypes 字段，导入时按空处理即可
+const EXPORT_VERSION = 5
+
+// 账本在 SQLite 里，这几项在 localStorage，不跟着备份走就算不上「一模一样」
+const SETTINGS_KEYS = {
+  salary: 'bk_salary_profile',
+  ai: 'bk_ai_settings',
+  watchlist: 'bk_fund_watchlist'
+}
+
+// 可由账本重新算出来的缓存：恢复后必须失效，否则还是按旧账本算的结果
+const DERIVED_KEYS = ['bk_ai_habits', 'bk_earn_sync_date']
+
+function clearDerivedCaches() {
+  for (const key of DERIVED_KEYS) {
+    try {
+      localStorage.removeItem(key)
+    } catch {
+      // 存储不可用时忽略
+    }
+  }
+}
+
+function readLocalJson(key) {
+  try {
+    return JSON.parse(localStorage.getItem(key) || 'null')
+  } catch {
+    return null
+  }
+}
+
+function readSettings() {
+  const out = {}
+  const salary = readLocalJson(SETTINGS_KEYS.salary)
+  if (salary && Object.keys(salary).length) out.salary = salary
+  const ai = readLocalJson(SETTINGS_KEYS.ai)
+  if (ai && Object.keys(ai).length) {
+    // API Key 是凭据，不进备份：备份经常通过微信 / 网盘传递
+    const { apiKey, ...rest } = ai
+    if (Object.keys(rest).length) out.ai = rest
+  }
+  // 行情页的自选列表是用户自己挑的，不是缓存
+  const watchlist = readLocalJson(SETTINGS_KEYS.watchlist)
+  if (Array.isArray(watchlist) && watchlist.length) out.watchlist = watchlist
+  return Object.keys(out).length ? out : null
+}
+
+function writeSettings(settings) {
+  if (!settings) return
+  if (settings.salary) {
+    try {
+      localStorage.setItem(SETTINGS_KEYS.salary, JSON.stringify(settings.salary))
+    } catch {
+      // 存储不可用就算了，不能因为一个设置项让整个恢复失败
+    }
+  }
+  if (settings.ai) {
+    // 只覆盖非敏感配置，本机已经填好的 apiKey 保留
+    const current = readLocalJson(SETTINGS_KEYS.ai) || {}
+    try {
+      localStorage.setItem(SETTINGS_KEYS.ai, JSON.stringify({ ...settings.ai, apiKey: current.apiKey || '' }))
+    } catch {
+      // 同上
+    }
+  }
+  if (Array.isArray(settings.watchlist)) {
+    try {
+      localStorage.setItem(SETTINGS_KEYS.watchlist, JSON.stringify(settings.watchlist))
+    } catch {
+      // 同上
+    }
+  }
+}
 
 export async function exportAllData() {
   const base = {
@@ -1509,7 +2185,9 @@ export async function exportAllData() {
     tags: await getTags(),
     installments: await getInstallments(),
     recurringRules: await getRecurringRules(),
-    budgets: await getBudgets()
+    budgets: await getBudgets(),
+    accountTypes: await getAccountTypes(),
+    settings: readSettings()
   }
   return base
 }
@@ -1527,6 +2205,13 @@ function stripJoined(t) {
     reimburse_status: t.reimburse_status || REIMBURSE.NONE,
     installment_id: t.installment_id || null,
     auto_source: t.auto_source || '',
+    // 账户已删的流水靠这两列显示原账户名，备份里也要带上，否则恢复后又变成「未知账户」
+    account_name_snapshot: t.account_name_snapshot || '',
+    to_account_name_snapshot: t.to_account_name_snapshot || '',
+    share_effect: t.share_effect || '',
+    realized_pnl: Number(t.realized_pnl) || 0,
+    split_group: t.split_group || '',
+    refund_of: t.refund_of ? Number(t.refund_of) : null,
     date: t.date,
     created_at: t.created_at || null
   }
@@ -1541,73 +2226,95 @@ export async function importAllData(data) {
   const installments = data.installments || []
   const recurringRules = data.recurringRules || []
   const budgets = data.budgets || []
+  const accountTypes = data.accountTypes || []
 
   if (useSQLite) {
-    // 清表属于无占位符 DDL
-    await CapacitorSQLite.execute({
-      database: DB_NAME,
-      statements: 'DELETE FROM transaction_tags; DELETE FROM transactions; DELETE FROM categories; DELETE FROM accounts; DELETE FROM tags; DELETE FROM installments; DELETE FROM recurring_rules; DELETE FROM budgets;'
-    })
-    for (const a of accounts) {
-      const p = accountPayload(a)
-      await runStatement(
-        `INSERT INTO accounts
-          (id,name,icon,type,initial_balance,credit_limit,bill_day,repay_day,market,symbol,shares,cost_price,
-           interest_code,interest_settled_date,auto_earn,sort_order,balance,created_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [Number(a.id), p.name, p.icon, p.type, p.initial_balance, p.credit_limit, p.bill_day, p.repay_day,
-          p.market, p.symbol, p.shares, p.cost_price, p.interest_code, p.interest_settled_date,
-          p.auto_earn, p.sort_order, p.initial_balance, a.created_at || null]
-      )
-    }
-    for (const c of categories) {
-      await runStatement('INSERT INTO categories (id,name,icon,type,sort_order,created_at) VALUES(?,?,?,?,?,?)',
-        [Number(c.id), c.name, c.icon || '📌', c.type || 'expense', c.sort_order || 0, c.created_at || null])
-    }
-    for (const g of tags) {
-      await runStatement('INSERT INTO tags (id,name,sort_order,created_at) VALUES(?,?,?,?)',
-        [Number(g.id), g.name, g.sort_order || 0, g.created_at || null])
-    }
-    for (const i of installments) {
-      await runStatement(
-        'INSERT INTO installments (id,name,total_amount,periods,category_id,account_id,note,start_date,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-        [Number(i.id), i.name, i.total_amount || 0, i.periods || 1, i.category_id || null,
-          i.account_id || null, i.note || '', i.start_date, i.created_at || null])
-    }
-    for (const r of recurringRules) {
-      await runStatement(
-        `INSERT INTO recurring_rules
-          (id,name,type,amount,category_id,account_id,to_account_id,note,merchant,frequency,start_date,end_date,last_generated,enabled,created_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [Number(r.id), r.name, r.type || TX.EXPENSE, r.amount || 0, r.category_id || null,
-          r.account_id || null, r.to_account_id || null, r.note || '', r.merchant || '',
-          r.frequency || FREQ.MONTHLY, r.start_date, r.end_date || '', r.last_generated || '',
-          Number(r.enabled) === 0 ? 0 : 1, r.created_at || null])
-    }
-    for (const b of budgets) {
-      // 旧备份只有 category_id，导出后统一补成 category_ids 集合
-      await runStatement(
-        `INSERT INTO budgets (id,name,scope,category_id,amount,period,carry_over,start_date,enabled,category_ids,created_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-        [Number(b.id), b.name || '', b.scope || BUDGET_SCOPE.TOTAL, b.category_id || null,
-          b.amount || 0, b.period || BUDGET_PERIOD.MONTHLY, Number(b.carry_over) ? 1 : 0,
-          b.start_date || '', Number(b.enabled) === 0 ? 0 : 1,
-          categoryIdsOf(b).join(','), b.created_at || null])
-    }
-    for (const t of transactions) {
-      const p = stripJoined(t)
-      await runStatement(
-        `INSERT INTO transactions
-          (id,type,amount,category_id,account_id,to_account_id,merchant,note,reimburse_status,installment_id,auto_source,date,created_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [p.id, p.type, p.amount, p.category_id, p.account_id, p.to_account_id, p.merchant,
-          p.note, p.reimburse_status, p.installment_id, p.auto_source, p.date, p.created_at]
-      )
-      for (const g of (t.tags || [])) {
-        await runStatement('INSERT OR IGNORE INTO transaction_tags (transaction_id,tag_id) VALUES(?,?)',
-          [p.id, Number(g.id)])
+    // 踩过的坑：插件的 execute 只按 ";\n" 切分语句。之前把清表写成一行多句
+    //（用 "; " 分隔），整串被当成单条交给 Android 的 execSQL，而它只执行第一条，
+    // 后面的 DELETE 被静默丢弃 —— 于是老账户还在，插入同 id 直接撞
+    // UNIQUE constraint failed: accounts.id。这里改成逐条 run，并整体包进事务
+    await inTransaction(async () => {
+      // 先清后插，transaction_tags / transactions 必须排在账户、分类之前
+      for (const table of ['transaction_tags', 'transactions', 'categories', 'accounts',
+        'tags', 'installments', 'recurring_rules', 'budgets', 'account_types']) {
+        await runStatement(`DELETE FROM ${table}`)
       }
-    }
+
+      // 自定义类型先写入：账户上的 type_id 引用它，顺序反了不会报错但看着乱
+      for (const t of accountTypes) {
+        const tp = typePayload(t)
+        await runStatement(
+          'INSERT INTO account_types (id,name,icon,kind,sort_order,created_at) VALUES(?,?,?,?,?,?)',
+          [Number(t.id), tp.name, tp.icon, tp.kind, tp.sort_order, t.created_at || null])
+      }
+
+      for (const a of accounts) {
+        const p = accountPayload(a)
+        await runStatement(
+          `INSERT INTO accounts
+            (id,name,icon,type,initial_balance,credit_limit,bill_day,repay_day,market,symbol,shares,cost_price,
+             interest_code,interest_settled_date,auto_earn,type_id,sort_order,balance,created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [Number(a.id), p.name, p.icon, p.type, p.initial_balance, p.credit_limit, p.bill_day, p.repay_day,
+            p.market, p.symbol, p.shares, p.cost_price, p.interest_code, p.interest_settled_date,
+            p.auto_earn, p.type_id, p.sort_order, p.initial_balance, a.created_at || null]
+        )
+      }
+      for (const c of categories) {
+        await runStatement('INSERT INTO categories (id,name,icon,type,sort_order,created_at) VALUES(?,?,?,?,?,?)',
+          [Number(c.id), c.name, c.icon || '📌', c.type || 'expense', c.sort_order || 0, c.created_at || null])
+      }
+      for (const g of tags) {
+        await runStatement('INSERT INTO tags (id,name,sort_order,created_at) VALUES(?,?,?,?)',
+          [Number(g.id), g.name, g.sort_order || 0, g.created_at || null])
+      }
+      for (const i of installments) {
+        await runStatement(
+          'INSERT INTO installments (id,name,total_amount,periods,category_id,account_id,note,start_date,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+          [Number(i.id), i.name, i.total_amount || 0, i.periods || 1, i.category_id || null,
+            i.account_id || null, i.note || '', i.start_date, i.created_at || null])
+      }
+      for (const r of recurringRules) {
+        await runStatement(
+          `INSERT INTO recurring_rules
+            (id,name,type,amount,category_id,account_id,to_account_id,note,merchant,frequency,start_date,end_date,last_generated,enabled,created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [Number(r.id), r.name, r.type || TX.EXPENSE, r.amount || 0, r.category_id || null,
+            r.account_id || null, r.to_account_id || null, r.note || '', r.merchant || '',
+            r.frequency || FREQ.MONTHLY, r.start_date, r.end_date || '', r.last_generated || '',
+            Number(r.enabled) === 0 ? 0 : 1, r.created_at || null])
+      }
+      for (const b of budgets) {
+        // 旧备份只有 category_id，导出后统一补成 category_ids 集合
+        await runStatement(
+          `INSERT INTO budgets (id,name,scope,category_id,amount,period,carry_over,start_date,enabled,category_ids,created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+          [Number(b.id), b.name || '', b.scope || BUDGET_SCOPE.TOTAL, b.category_id || null,
+            b.amount || 0, b.period || BUDGET_PERIOD.MONTHLY, Number(b.carry_over) ? 1 : 0,
+            b.start_date || '', Number(b.enabled) === 0 ? 0 : 1,
+            categoryIdsOf(b).join(','), b.created_at || null])
+      }
+      for (const t of transactions) {
+        const p = stripJoined(t)
+        await runStatement(
+          `INSERT INTO transactions
+            (id,type,amount,category_id,account_id,to_account_id,merchant,note,reimburse_status,installment_id,auto_source,
+             account_name_snapshot,to_account_name_snapshot,share_effect,realized_pnl,split_group,refund_of,date,created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [p.id, p.type, p.amount, p.category_id, p.account_id, p.to_account_id, p.merchant,
+            p.note, p.reimburse_status, p.installment_id, p.auto_source,
+            p.account_name_snapshot, p.to_account_name_snapshot, p.share_effect, p.realized_pnl, p.split_group, p.refund_of, p.date, p.created_at]
+        )
+        for (const g of (t.tags || [])) {
+          await runStatement('INSERT OR IGNORE INTO transaction_tags (transaction_id,tag_id) VALUES(?,?)',
+            [p.id, Number(g.id)])
+        }
+      }
+    })
+
+    // 设置项不在事务里：localStorage 写入不参与 SQLite 事务，失败也不应该回滚账本
+    writeSettings(data.settings)
+    clearDerivedCaches()
     return
   }
 
@@ -1615,6 +2322,7 @@ export async function importAllData(data) {
     const p = accountPayload(a)
     return { id: Number(a.id), ...p, balance: p.initial_balance, created_at: a.created_at || null }
   }))
+  lsSet('accountTypes', accountTypes.map(t => ({ ...typePayload(t), id: Number(t.id), created_at: t.created_at || null })))
   lsSet('categories', categories.map(c => ({ ...c, id: Number(c.id) })))
   lsSet('tags', tags.map(g => ({ ...g, id: Number(g.id) })))
   lsSet('installments', installments.map(i => ({ ...i, id: Number(i.id) })))
@@ -1628,4 +2336,7 @@ export async function importAllData(data) {
     }
   }
   lsSet('transactionTags', links)
+
+  writeSettings(data.settings)
+  clearDerivedCaches()
 }
