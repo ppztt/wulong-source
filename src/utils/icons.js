@@ -1,8 +1,22 @@
 // 品牌图标：SVG 取自 Simple Icons（https://simpleicons.org，CC0 1.0 公共领域）
 // 图标文件可自由复制使用；商标权属各品牌方，此处仅用于指示账户归属（指示性使用），不代表官方背书。
-// 只收录 Simple Icons 有官方图形的品牌，没有的一律用 emoji，不做字标凑数。
+// 国内银行用真实行标 SVG（裁自公开矢量图标仓库，见下方银行区块），其余用 Simple Icons 官方图形或 emoji。
 // 存储格式为 "biz:key"，与 emoji 图标（如 "💰"）共用同一个 icon 字段。
-// color 为底色，fg 为图标填充色（默认白色）。
+// color 为底色，fg 为图标填充色（默认白色）；银行行标自带颜色，由 logo 字段单独渲染在白底上。
+
+import cmbLogo from '../assets/bank-logos/cmb.svg?raw'
+import icbcLogo from '../assets/bank-logos/icbc.svg?raw'
+import ccbLogo from '../assets/bank-logos/ccb.svg?raw'
+import abcLogo from '../assets/bank-logos/abc.svg?raw'
+import bocLogo from '../assets/bank-logos/boc.svg?raw'
+import bocomLogo from '../assets/bank-logos/bocom.svg?raw'
+import psbcLogo from '../assets/bank-logos/psbc.svg?raw'
+import citicLogo from '../assets/bank-logos/citic.svg?raw'
+import cmbcLogo from '../assets/bank-logos/cmbc.svg?raw'
+import spdbLogo from '../assets/bank-logos/spdb.svg?raw'
+import cibLogo from '../assets/bank-logos/cib.svg?raw'
+import pinganLogo from '../assets/bank-logos/pingan.svg?raw'
+import cgbLogo from '../assets/bank-logos/cgb.svg?raw'
 
 export const BRAND_ICONS = {
   alipay: {
@@ -64,21 +78,238 @@ export const BRAND_ICONS = {
   },
 
   // ========== 国内银行 ==========
-  // Simple Icons 未收录国内银行图形，用银行主色底 + 行名简称字标（与各家账单里的做法一致）
-  cmb: { label: '招商银行', bank: true, color: '#D4262E', text: '招' },
-  icbc: { label: '工商银行', bank: true, color: '#E60012', text: '工' },
-  ccb: { label: '建设银行', bank: true, color: '#0068B7', text: '建' },
-  abc: { label: '农业银行', bank: true, color: '#009A44', text: '农' },
-  boc: { label: '中国银行', bank: true, color: '#A81E24', text: '中' },
-  bocom: { label: '交通银行', bank: true, color: '#00559B', text: '交' },
-  psbc: { label: '邮储银行', bank: true, color: '#007A33', text: '邮' },
-  citic: { label: '中信银行', bank: true, color: '#C8102E', text: '信' },
-  cmbc: { label: '民生银行', bank: true, color: '#0B5CAB', text: '民' },
-  spdb: { label: '浦发银行', bank: true, color: '#005BAA', text: '浦' },
-  cib: { label: '兴业银行', bank: true, color: '#003A8C', text: '兴' }
+  // 真实行标裁自公开矢量图标仓库：orzFly/payment-webfont-cn（CC0 公共领域），
+  // 民生/兴业/广发取自 milesking/china-bank-logo-vector-svg；图形仅取行标部分，
+  // 渲染为白底彩标，与各家银行 App 的图标观感一致。商标权属各银行，仅作指示性使用。
+  cmb: { label: '招商银行', bank: true, color: '#D4262E', text: '招', logo: cmbLogo },
+  icbc: { label: '工商银行', bank: true, color: '#E60012', text: '工', logo: icbcLogo },
+  ccb: { label: '建设银行', bank: true, color: '#0068B7', text: '建', logo: ccbLogo },
+  abc: { label: '农业银行', bank: true, color: '#009A44', text: '农', logo: abcLogo },
+  boc: { label: '中国银行', bank: true, color: '#A81E24', text: '中', logo: bocLogo },
+  bocom: { label: '交通银行', bank: true, color: '#00559B', text: '交', logo: bocomLogo },
+  psbc: { label: '邮储银行', bank: true, color: '#007A33', text: '邮', logo: psbcLogo },
+  citic: { label: '中信银行', bank: true, color: '#C8102E', text: '信', logo: citicLogo },
+  cmbc: { label: '民生银行', bank: true, color: '#0B5CAB', text: '民', logo: cmbcLogo },
+  spdb: { label: '浦发银行', bank: true, color: '#005BAA', text: '浦', logo: spdbLogo },
+  cib: { label: '兴业银行', bank: true, color: '#003A8C', text: '兴', logo: cibLogo },
+  pingan: { label: '平安银行', bank: true, color: '#EA5504', text: '平', logo: pinganLogo },
+  cgb: { label: '广发银行', bank: true, color: '#C8161D', text: '广', logo: cgbLogo }
 }
 
 export const BRAND_PREFIX = 'biz:'
+export const GLYPH_PREFIX = 'ic:'
+
+// 通用账户图标：24x24 线性 SVG，统一 1.8 描边与圆头圆角，和底部导航同一套语言。
+// 每个图标自带柔和的彩色底块（bg）与主色（color），由 AppIcon 渲染成小方块。
+const GLYPH_DEFS = [
+  {
+    key: 'wallet',
+    label: '钱包',
+    color: '#2F6BFF',
+    bg: '#EDF2FF',
+    paths: '<rect x="3.5" y="7" width="17" height="13" rx="3"/><path d="M3.5 9.4V6.8A2.3 2.3 0 0 1 5.8 4.5h10.4a1.8 1.8 0 0 1 1.8 1.8v.7"/><path d="M15.8 13.5h4.7"/><circle cx="15.8" cy="13.5" r="1" fill="currentColor" stroke="none"/>'
+  },
+  {
+    key: 'cash',
+    label: '现金',
+    color: '#0E9F6E',
+    bg: '#E6F7F0',
+    paths: '<rect x="2.8" y="6" width="18.4" height="12" rx="2.6"/><circle cx="12" cy="12" r="2.7"/><circle cx="6.3" cy="9.2" r="0.8" fill="currentColor" stroke="none"/><circle cx="17.7" cy="14.8" r="0.8" fill="currentColor" stroke="none"/>'
+  },
+  {
+    key: 'card',
+    label: '银行卡',
+    color: '#4F46E5',
+    bg: '#EEF0FE',
+    paths: '<rect x="2.8" y="5.5" width="18.4" height="13" rx="3"/><path d="M2.8 9.8h18.4"/><path d="M6.4 14.4h3.6"/>'
+  },
+  {
+    key: 'credit',
+    label: '信用卡',
+    color: '#E5484D',
+    bg: '#FDECEC',
+    paths: '<rect x="2.8" y="5.5" width="18.4" height="13" rx="3"/><path d="M2.8 9.8h18.4"/><path d="M14.6 12.6a4.3 4.3 0 0 1 0 4.4"/><path d="M17.2 11.6a7 7 0 0 1 0 6.4"/>'
+  },
+  {
+    key: 'bank',
+    label: '银行',
+    color: '#1E40AF',
+    bg: '#E8EDFB',
+    paths: '<path d="M3.4 9.4 12 4.2l8.6 5.2"/><path d="M5.4 9.4h13.2"/><path d="M6.8 9.4v7.2M12 9.4v7.2M17.2 9.4v7.2"/><path d="M4.6 19.2h14.8"/>'
+  },
+  {
+    key: 'phone',
+    label: '手机',
+    color: '#7C3AED',
+    bg: '#F1EBFE',
+    paths: '<rect x="6.8" y="2.8" width="10.4" height="18.4" rx="2.8"/><path d="M10.8 18.2h2.4"/><path d="M10.2 9.2h3.6M12 7.8v4.2M10.4 11h3.2"/>'
+  },
+  {
+    key: 'coins',
+    label: '零钱',
+    color: '#D97706',
+    bg: '#FEF3E2',
+    paths: '<ellipse cx="12" cy="6.8" rx="6.6" ry="2.8"/><path d="M5.4 6.8v4.4c0 1.5 3 2.8 6.6 2.8s6.6-1.3 6.6-2.8V6.8"/><path d="M5.4 11.2v4.4c0 1.5 3 2.8 6.6 2.8s6.6-1.3 6.6-2.8v-4.4"/>'
+  },
+  {
+    key: 'fund',
+    label: '基金',
+    color: '#0891B2',
+    bg: '#E0F5FA',
+    paths: '<path d="M3.5 18.5h17"/><path d="M5 15.4 9.6 10.8l3.4 3.2 5.9-6.4"/><path d="M15.6 7.6H19v3.4"/>'
+  },
+  {
+    key: 'gold',
+    label: '黄金',
+    color: '#B7791F',
+    bg: '#FFF4D6',
+    paths: '<path d="M6.4 7.4h11.2l2.4 8.4a1.6 1.6 0 0 1-1.5 2.1H3.5a1.6 1.6 0 0 1-1.5-2.1z"/><path d="M8.6 11.5h6.8"/>'
+  },
+  {
+    key: 'gem',
+    label: '理财',
+    color: '#0D9488',
+    bg: '#DDF5F1',
+    paths: '<path d="M7.2 4.8h9.6L21 9.6 12 20 3 9.6z"/><path d="M3 9.6h18"/><path d="m8.4 9.6 3.6 10.4 3.6-10.4"/>'
+  },
+  {
+    key: 'target',
+    label: '目标',
+    color: '#EC4899',
+    bg: '#FDECF4',
+    paths: '<circle cx="12" cy="12" r="8.4"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>'
+  },
+  {
+    key: 'home',
+    label: '房产',
+    color: '#C2410C',
+    bg: '#FFEDE3',
+    paths: '<path d="M4 10.6 12 4l8 6.6"/><path d="M6.2 9.5v9.9h11.6V9.5"/><path d="M10 19.4v-5.2h4v5.2"/>'
+  },
+  {
+    key: 'car',
+    label: '车产',
+    color: '#475569',
+    bg: '#EEF2F6',
+    paths: '<path d="M3.8 15.6v-3.8l1.8-4.2a2 2 0 0 1 1.9-1.2h9a2 2 0 0 1 1.9 1.2l1.8 4.2v3.8"/><path d="M3.8 12.2h16.4"/><circle cx="7.6" cy="15.8" r="1.6"/><circle cx="16.4" cy="15.8" r="1.6"/>'
+  },
+  {
+    key: 'work',
+    label: '工资',
+    color: '#0F766E',
+    bg: '#E0F5F0',
+    paths: '<rect x="3.5" y="7.5" width="17" height="12" rx="2.8"/><path d="M9 7.5V6a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1.5"/><path d="M3.5 12.6h17"/>'
+  },
+  {
+    key: 'shield',
+    label: '保险',
+    color: '#334155',
+    bg: '#E9EDF3',
+    paths: '<path d="M12 3.2 19 6v5.3c0 4.4-2.8 7.7-7 9.5-4.2-1.8-7-5.1-7-9.5V6z"/><path d="m9 12 2.1 2.1 3.9-4"/>'
+  },
+  {
+    key: 'gift',
+    label: '礼物',
+    color: '#DB2777',
+    bg: '#FCEBF3',
+    paths: '<rect x="4" y="8.5" width="16" height="4.2" rx="1.2"/><path d="M5.6 12.7v6.8h12.8v-6.8"/><path d="M12 8.5v11"/><path d="M12 8.5C10.4 5 7.2 5.3 7.2 7.1c0 1 1.4 1.4 4.8 1.4s4.8-.4 4.8-1.4c0-1.8-3.2-2.1-4.8 0z"/>'
+  },
+  {
+    key: 'receipt',
+    label: '账单',
+    color: '#64748B',
+    bg: '#F1F5F9',
+    paths: '<path d="M6.5 3.5h8l3.5 3.5v13.5H6.5z"/><path d="M14.5 3.5V7H18"/><path d="M9.2 12.5h5.6M9.2 15.8h3.8"/>'
+  },
+  {
+    key: 'tag',
+    label: '标签',
+    color: '#A21CAF',
+    bg: '#FBEAF7',
+    paths: '<path d="M4 11.4V4.8a.8.8 0 0 1 .8-.8h6.6l8.5 8.5a1.6 1.6 0 0 1 0 2.3l-5.7 5.7a1.6 1.6 0 0 1-2.3 0z"/><circle cx="8.2" cy="8.2" r="1.2"/>'
+  }
+]
+
+export const GLYPH_ICONS = GLYPH_DEFS.map(def => ({
+  ...def,
+  value: GLYPH_PREFIX + def.key
+}))
+
+const GLYPH_BY_VALUE = Object.fromEntries(GLYPH_ICONS.map(item => [item.value, item]))
+
+// 旧账户里存的是 emoji，渲染时映射到新图标，不用改库也能统一观感
+export const LEGACY_EMOJI_GLYPH = {
+  '💰': 'cash',
+  '💵': 'cash',
+  '💳': 'credit',
+  '🏦': 'bank',
+  '📱': 'phone',
+  '🪙': 'coins',
+  '👛': 'wallet',
+  '🏧': 'bank',
+  '💎': 'gem',
+  '🥇': 'gold',
+  '📈': 'fund',
+  '🎯': 'target',
+  '🏷️': 'tag',
+  '💼': 'work',
+  '🏠': 'home',
+  '🚗': 'car',
+  '🎁': 'gift',
+  '🧾': 'receipt',
+  '🛡️': 'shield'
+}
+
+// 行标是带颜色的 SVG 文本，转成 data URL 交给 img 渲染；按 SVG 内容缓存，避免每个图标实例重复编码
+const LOGO_URL_CACHE = new Map()
+export function brandLogoUrl(brand) {
+  if (!brand || !brand.logo) return ''
+  if (!LOGO_URL_CACHE.has(brand.logo)) {
+    LOGO_URL_CACHE.set(brand.logo, `data:image/svg+xml;charset=utf-8,${encodeURIComponent(brand.logo)}`)
+  }
+  return LOGO_URL_CACHE.get(brand.logo)
+}
+
+// 非品牌 / 线性图标返回 null，调用方回落为文本渲染
+export function getBrandIcon(icon) {
+  if (typeof icon !== 'string' || !icon.startsWith(BRAND_PREFIX)) return null
+  return BRAND_ICONS[icon.slice(BRAND_PREFIX.length)] || null
+}
+
+export function isBrandIcon(icon) {
+  return !!getBrandIcon(icon)
+}
+
+export function getGlyphIcon(icon) {
+  if (typeof icon !== 'string') return null
+  if (icon.startsWith(GLYPH_PREFIX)) return GLYPH_BY_VALUE[icon] || null
+  const legacyKey = LEGACY_EMOJI_GLYPH[icon]
+  return legacyKey ? GLYPH_BY_VALUE[GLYPH_PREFIX + legacyKey] || null : null
+}
+
+export function isGlyphIcon(icon) {
+  return !!getGlyphIcon(icon)
+}
+
+// 自带底块的图标（品牌 logo / 线性图标）：外层容器不再叠加浅色背景
+export function isTileIcon(icon) {
+  return isBrandIcon(icon) || isGlyphIcon(icon)
+}
+
+// 打开编辑时把旧 emoji 归一成 ic: 值，选择器能正确高亮对应项
+export function normalizeIconValue(icon) {
+  const glyph = getGlyphIcon(icon)
+  if (glyph) return glyph.value
+  return typeof icon === 'string' ? icon : ''
+}
+
+export function resolveIconLabel(icon) {
+  const glyph = getGlyphIcon(icon)
+  if (glyph) return glyph.label
+  const brand = getBrandIcon(icon)
+  if (brand) return brand.label
+  return '自定义图标'
+}
 
 // 基础图标：emoji 与品牌图标共用同一个 icon 字段，这里补上文字描述供选择器展示
 export const EMOJI_ICONS = [
@@ -100,16 +331,6 @@ export function brandIconValue(key) {
   return BRAND_PREFIX + key
 }
 
-// 非品牌图标返回 null，调用方回落为 emoji 文本渲染
-export function getBrandIcon(icon) {
-  if (typeof icon !== 'string' || !icon.startsWith(BRAND_PREFIX)) return null
-  return BRAND_ICONS[icon.slice(BRAND_PREFIX.length)] || null
-}
-
-export function isBrandIcon(icon) {
-  return !!getBrandIcon(icon)
-}
-
 // 供图标选择器使用的列表
 const ALL_BRAND_OPTIONS = Object.entries(BRAND_ICONS).map(([key, value]) => ({
   key,
@@ -120,9 +341,9 @@ const ALL_BRAND_OPTIONS = Object.entries(BRAND_ICONS).map(([key, value]) => ({
 export const BRAND_OPTIONS = ALL_BRAND_OPTIONS.filter(item => !item.bank)
 export const BANK_OPTIONS = ALL_BRAND_OPTIONS.filter(item => item.bank)
 
-// 选择器按组展示，每组都是 { value, label } 结构
+// 选择器按组展示，每组都是 { value, label } 结构；用 tab 切换一页只展示一组
 export const ICON_GROUPS = [
-  { key: 'basic', label: '基础图标', items: EMOJI_ICONS },
+  { key: 'basic', label: '通用', items: GLYPH_ICONS },
   { key: 'brand', label: '常用 App', items: BRAND_OPTIONS },
   { key: 'bank', label: '银行', items: BANK_OPTIONS }
 ]
@@ -140,14 +361,17 @@ const ACCOUNT_ICON_RULES = [
   [/民生/, 'biz:cmbc'],
   [/浦发/, 'biz:spdb'],
   [/兴业/, 'biz:cib'],
+  [/平安/, 'biz:pingan'],
+  [/广发/, 'biz:cgb'],
   [/支付宝|余额宝/, 'biz:alipay'],
   [/微信|零钱通/, 'biz:wechat'],
   [/淘宝/, 'biz:taobao'],
   [/美团/, 'biz:meituan'],
-  [/黄金|积存/, '🥇'],
-  [/基金|债基|股票|证券|同花顺|帮你投|理财/, '💎'],
-  [/信用卡|花呗|白条|借入|借出/, '💳'],
-  [/银行|卡/, '🏦']
+  [/黄金|积存/, 'ic:gold'],
+  [/基金|股票|证券|同花顺|帮你投/, 'ic:fund'],
+  [/债基|理财/, 'ic:gem'],
+  [/信用卡|花呗|白条|借入|借出/, 'ic:credit'],
+  [/银行|卡/, 'ic:bank']
 ]
 
 export function guessAccountIcon(name) {
@@ -155,5 +379,5 @@ export function guessAccountIcon(name) {
   for (const [pattern, icon] of ACCOUNT_ICON_RULES) {
     if (pattern.test(text)) return icon
   }
-  return '💰'
+  return 'ic:cash'
 }

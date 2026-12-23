@@ -3,8 +3,18 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#4A90D9" />
+  <meta name="theme-color" content="#2F6BFF" />
+  <link rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="apple-touch-icon" href="/favicon.png" />
   <title>乌龙记账</title>
+  <script>
+    // 首帧前定好主题，避免浅色闪一下再变深（与 src/utils/theme.js 同逻辑）
+    try {
+      var m = localStorage.getItem('bk_theme') || 'system'
+      var d = m === 'dark' || (m === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
+      document.documentElement.dataset.theme = d ? 'dark' : 'light'
+    } catch (e) {}
+  </script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     html, body { height: 100%; overflow: hidden; }
